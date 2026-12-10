@@ -22,6 +22,7 @@ import { formatPrice, formatNumber } from '../lib/utils';
 import { useTheme } from '../contexts/ThemeContext';
 import { toast } from 'sonner';
 import { ViewLoader } from './LoadingScreen';
+import { loadKitchenPayload } from './KitchenCard';
 
 // Filter types
 type PaymentMethodFilter = 'cash' | 'online' | 'card' | 'on_delivery';
@@ -286,11 +287,15 @@ export function SalesView() {
       const itemsWithCategory = await Promise.all(
         saleItems.map(async (item) => {
           let category = 'otros';
+          let kitchen: { assembly_steps?: string; recipe_lines: string[] } = {
+            recipe_lines: [],
+          };
           try {
             const product = await db.get<Product>('products', item.product_id);
             if (product?.category) {
               category = product.category;
             }
+            kitchen = await loadKitchenPayload(item.product_id);
           } catch (error) {
             console.warn(`Could not fetch category for product ${item.product_id}:`, error);
           }
@@ -302,6 +307,8 @@ export function SalesView() {
             removed_ingredients: item.removed_ingredients || [],
             combo_name: item.combo_name || null,
             category: category,
+            assembly_steps: kitchen.assembly_steps,
+            recipe_lines: kitchen.recipe_lines,
             variable_ingredients: item.variable_ingredients
               ? item.variable_ingredients.map((v) => ({
                   name: v.name,

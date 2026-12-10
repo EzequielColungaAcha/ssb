@@ -66,6 +66,8 @@ import { useMateriaPrima } from '../hooks/useMateriaPrima';
 import { useCombo, ComboSelection } from '../hooks/useCombo';
 import { useTheme } from '../contexts/ThemeContext';
 import { formatPrice, formatNumber } from '../lib/utils';
+import { KitchenDetails, loadKitchenPayload } from './KitchenCard';
+import { ShopPulse } from './ShopPulse';
 import {
   defaultComboSelectionsFromSlots,
   resolveComboPrice,
@@ -1329,9 +1331,15 @@ export function POSView() {
 
       if (mode === 'off') return;
 
+      const kitchen = await Promise.all(
+        items.map((item) => loadKitchenPayload(item.product_id).catch(() => ({
+          recipe_lines: [] as string[],
+          assembly_steps: undefined,
+        })))
+      );
       const orderData = {
         sale_number: saleNumber,
-        items: items.map((item) => ({
+        items: items.map((item, index) => ({
           product_name: item.product_name,
           quantity: item.quantity,
           product_price: item.product_price,
@@ -1342,6 +1350,8 @@ export function POSView() {
             name: v.name,
             quantity: v.quantity,
           })) || null,
+          assembly_steps: kitchen[index]?.assembly_steps,
+          recipe_lines: kitchen[index]?.recipe_lines,
         })),
         total,
         payment_method: paymentMethod,
@@ -3102,6 +3112,15 @@ export function POSView() {
         style={{ backgroundColor: 'var(--color-background)' }}
       >
         <div className='flex-1 overflow-auto scrollbar-hide relative'>
+          <ShopPulse
+            products={products}
+            materiaPrima={materiaPrima}
+            productLinks={productMPCache}
+            onApplyPrice={async (product, price) => {
+              await updateProduct(product.id, { price, price_type: 'fixed' });
+              await refreshProducts();
+            }}
+          />
           {/* Sticky Filter Container */}
           <div
             className='sticky top-0 z-20'
@@ -4576,11 +4595,17 @@ export function POSView() {
                                           style={{
                                             color: 'var(--color-primary)',
                                           }}
-                                        >
-                                          Sin:{' '}
-                                          {item.removed_ingredients.join(', ')}
-                                        </div>
-                                      )}
+                                    >
+                                      Sin:{' '}
+                                      {item.removed_ingredients.join(', ')}
+                                    </div>
+                                  )}
+                                    <div className='ml-4'>
+                                      <KitchenDetails
+                                        steps={item.assembly_steps}
+                                        lines={item.recipe_lines}
+                                      />
+                                    </div>
 
                                     {/* Inline ingredient toggles */}
                                     {isEditingThis && (
@@ -4729,6 +4754,12 @@ export function POSView() {
                                       Sin: {item.removed_ingredients.join(', ')}
                                     </div>
                                   )}
+                                <div className='ml-4'>
+                                  <KitchenDetails
+                                    steps={item.assembly_steps}
+                                    lines={item.recipe_lines}
+                                  />
+                                </div>
 
                                 {/* Inline ingredient toggles */}
                                 {isEditingThis && (

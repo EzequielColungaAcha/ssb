@@ -2,12 +2,15 @@ import { useState, useEffect, useCallback } from 'react';
 import {
   db,
   MateriaPrima,
+  Preparation,
   priceValuesDiffer,
   ProductMateriaPrima,
+  ProductPreparation,
   Product,
   recordPriceChange,
 } from '../lib/indexeddb';
 import { priceFromMarkup } from '../lib/pricing';
+import { effectiveUnitCost, preparationUnitCost } from '../lib/costing';
 
 export function useMateriaPrima() {
   const [materiaPrima, setMateriaPrima] = useState<MateriaPrima[]>([]);
@@ -114,6 +117,14 @@ export function useMateriaPrima() {
           previous_value: existing.cost_per_unit,
           new_value: updated.cost_per_unit,
         });
+      }
+      const wasteChanged =
+        updates.waste_percent !== undefined &&
+        (existing.waste_percent || 0) !== (updated.waste_percent || 0);
+      const costChanged =
+        updates.cost_per_unit !== undefined &&
+        priceValuesDiffer(existing.cost_per_unit, updated.cost_per_unit);
+      if (wasteChanged || costChanged) {
         await recalculateAffectedProductsCost(id);
       }
 
@@ -279,7 +290,7 @@ export function useMateriaPrima() {
           const qty = link.is_variable
             ? (link.default_quantity ?? 1)
             : link.quantity;
-          totalCost += mp.cost_per_unit * qty;
+          totalCost += effectiveUnitCost(mp.cost_per_unit, mp.waste_percent) * qty;
 
           // Store variable ingredient default quantities for linked ingredients
           if (link.is_variable) {
@@ -306,7 +317,24 @@ export function useMateriaPrima() {
           // linkedQty = (parentDefaultQty * multiplier) + offset
           const linkedQty =
             parentQty * link.linked_multiplier + (link.quantity || 0);
-          totalCost += mp.cost_per_unit * linkedQty;
+          totalCost += effectiveUnitCost(mp.cost_per_unit, mp.waste_percent) * linkedQty;
+        }
+      }
+
+      if (db.hasStore('preparations') && db.hasStore('product_preparations')) {
+        const [uses, preparations, allMateriaPrima] = await Promise.all([
+          db.getAllByIndex<ProductPreparation>(
+            'product_preparations',
+            'product_id',
+            productId
+          ),
+          db.getAll<Preparation>('preparations'),
+          db.getAll<MateriaPrima>('materia_prima'),
+        ]);
+        for (const use of uses) {
+          const preparation = preparations.find((item) => item.id === use.preparation_id);
+          if (!preparation) continue;
+          totalCost += preparationUnitCost(preparation, allMateriaPrima) * (use.quantity || 0);
         }
       }
 
@@ -329,7 +357,23 @@ export function useMateriaPrima() {
       );
 
       // Get unique product IDs
-      const productIds = [...new Set(links.map((l) => l.product_id))];
+      const productIds = new Set(links.map((l) => l.product_id));
+      if (db.hasStore('preparations') && db.hasStore('product_preparations')) {
+        const [preparations, uses] = await Promise.all([
+          db.getAll<Preparation>('preparations'),
+          db.getAll<ProductPreparation>('product_preparations'),
+        ]);
+        const preparationIds = new Set(
+          preparations
+            .filter((preparation) =>
+              preparation.items.some((item) => item.materia_prima_id === materiaPrimaId)
+            )
+            .map((preparation) => preparation.id)
+        );
+        for (const use of uses) {
+          if (preparationIds.has(use.preparation_id)) productIds.add(use.product_id);
+        }
+      }
 
       // Recalculate and update each product
       for (const productId of productIds) {
@@ -368,6 +412,31 @@ export function useMateriaPrima() {
       }
     } catch (error) {
       console.error('Error recalculating affected products cost:', error);
+    }
+  };
+
+  const refreshProductsUsingPreparation = async (preparationId: string) => {
+    await db.init();
+    if (!db.hasStore('product_preparations')) return;
+    const uses = await db.getAllByIndex<ProductPreparation>(
+      'product_preparations',
+      'preparation_id',
+      preparationId
+    );
+    for (const use of uses) {
+      const cost = await calculateProductCost(use.product_id);
+      const product = await db.get<Product>('products', use.product_id);
+      if (!product?.uses_materia_prima) continue;
+      const price =
+        product.price_type === 'markup'
+          ? priceFromMarkup(cost, product.markup_percent ?? 0)
+          : product.price;
+      await db.put('products', {
+        ...product,
+        production_cost: cost,
+        price,
+        updated_at: new Date().toISOString(),
+      });
     }
   };
 
@@ -515,6 +584,7 @@ export function useMateriaPrima() {
     getProductMateriaPrimaCached,
     setProductMateriaPrima,
     calculateProductCost,
+    refreshProductsUsingPreparation,
     checkStockAvailability,
     deductMateriaPrimaStock,
     calculateAvailableStock,

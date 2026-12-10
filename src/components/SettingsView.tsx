@@ -47,6 +47,8 @@ export function SettingsView() {
   const [kdsMode, setKdsMode] = useState<KdsMode>('off');
   const [kdsUrl, setKdsUrl] = useState('http://192.168.1.100:3001');
   const [deliveryCharge, setDeliveryCharge] = useState<number>(0);
+  const [monthlyFixedCosts, setMonthlyFixedCosts] = useState<number>(0);
+  const [targetMargin, setTargetMargin] = useState<number>(15);
   const [freeDeliveryThreshold, setFreeDeliveryThreshold] = useState<number>(0);
   const [updateUrl, setUpdateUrl] = useState('');
   const [isInitialized, setIsInitialized] = useState(false);
@@ -101,6 +103,8 @@ export function SettingsView() {
         setKdsMode(loadedKdsMode);
         setKdsUrl(loadedKdsUrl);
         setDeliveryCharge(loadedDeliveryCharge);
+        setMonthlyFixedCosts(settings?.monthly_fixed_costs || 0);
+        setTargetMargin(settings?.target_margin_percent || 15);
         setFreeDeliveryThreshold(loadedFreeDeliveryThreshold);
         setUpdateUrl(loadedUpdateUrl);
 
@@ -153,6 +157,8 @@ export function SettingsView() {
           kds_enabled: kdsMode === 'server', // keep legacy field in sync
           kds_url: kdsUrl,
           delivery_charge: deliveryCharge,
+          monthly_fixed_costs: monthlyFixedCosts,
+          target_margin_percent: targetMargin,
           free_delivery_threshold: freeDeliveryThreshold,
           update_url: updateUrl || undefined,
           updated_at: new Date().toISOString(),
@@ -181,7 +187,7 @@ export function SettingsView() {
         clearTimeout(saveTimeoutRef.current);
       }
     };
-  }, [isInitialized, colors, acronym, logoImage, businessName, kdsMode, kdsUrl, deliveryCharge, freeDeliveryThreshold, updateUrl, syncThemeToKDS, theme, applyLocal]);
+  }, [isInitialized, colors, acronym, logoImage, businessName, kdsMode, kdsUrl, deliveryCharge, monthlyFixedCosts, targetMargin, freeDeliveryThreshold, updateUrl, syncThemeToKDS, theme, applyLocal]);
 
   const handleColorChange = (
     mode: 'light' | 'dark',
@@ -634,6 +640,39 @@ export function SettingsView() {
             />
             <p className='text-sm text-gray-500 dark:text-gray-400 mt-2'>
               Monto fijo que se agrega al total cuando el pedido es delivery
+            </p>
+          </div>
+          <div>
+            <Label htmlFor='fixed-costs'>Gastos fijos por mes</Label>
+            <Input
+              id='fixed-costs'
+              type='number'
+              min='0'
+              value={monthlyFixedCosts}
+              onChange={(e) => { markModified(); setMonthlyFixedCosts(Number(e.target.value) || 0); }}
+              placeholder='1000000'
+              className='mt-2'
+              disabled={saving}
+            />
+            <p className='text-sm text-gray-500 dark:text-gray-400 mt-2'>
+              Alquiler, sueldos, luz, gas y monotributo. Se reparten como un porcentaje de lo facturado en el mes.
+            </p>
+          </div>
+          <div>
+            <Label htmlFor='target-margin'>Margen objetivo (%)</Label>
+            <Input
+              id='target-margin'
+              type='number'
+              min='1'
+              max='99'
+              value={targetMargin}
+              onChange={(e) => { markModified(); setTargetMargin(Number(e.target.value) || 0); }}
+              placeholder='15'
+              className='mt-2'
+              disabled={saving}
+            />
+            <p className='text-sm text-gray-500 dark:text-gray-400 mt-2'>
+              Lo que querés que quede de cada venta después de la receta y los gastos fijos. El delivery no entra en esta cuenta.
             </p>
           </div>
 

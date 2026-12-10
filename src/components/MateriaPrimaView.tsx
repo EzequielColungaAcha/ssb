@@ -6,6 +6,7 @@ import { MateriaPrima } from '../lib/indexeddb';
 import { formatPrice, formatNumber } from '../lib/utils';
 import { ViewLoader } from './LoadingScreen';
 import { PriceHistoryAccordion } from './PriceHistoryAccordion';
+import { PreparationsPanel } from './PreparationsPanel';
 
 export function MateriaPrimaView() {
   const {
@@ -13,6 +14,7 @@ export function MateriaPrimaView() {
     addMateriaPrima,
     updateMateriaPrima,
     deleteMateriaPrima,
+    refreshProductsUsingPreparation,
     loading,
   } = useMateriaPrima();
   const [showForm, setShowForm] = useState(false);
@@ -22,6 +24,7 @@ export function MateriaPrimaView() {
     unit: 'units' as 'units' | 'kg',
     stock: '',
     cost_per_unit: '',
+    waste_percent: '',
   });
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -34,6 +37,7 @@ export function MateriaPrimaView() {
           unit: formData.unit,
           stock: parseFloat(formData.stock),
           cost_per_unit: parseFloat(formData.cost_per_unit),
+          waste_percent: parseFloat(formData.waste_percent) || 0,
         } as Partial<MateriaPrima>);
       } else {
         await addMateriaPrima({
@@ -41,6 +45,7 @@ export function MateriaPrimaView() {
           unit: formData.unit,
           stock: parseFloat(formData.stock),
           cost_per_unit: parseFloat(formData.cost_per_unit),
+          waste_percent: parseFloat(formData.waste_percent) || 0,
         });
       }
 
@@ -49,6 +54,7 @@ export function MateriaPrimaView() {
         unit: 'units',
         stock: '',
         cost_per_unit: '',
+        waste_percent: '',
       });
       setShowForm(false);
       setEditingId(null);
@@ -69,6 +75,7 @@ export function MateriaPrimaView() {
       unit: mp.unit,
       stock: mp.stock.toString(),
       cost_per_unit: mp.cost_per_unit.toString(),
+      waste_percent: mp.waste_percent ? String(mp.waste_percent) : '',
     });
     setEditingId(mp.id);
     setShowForm(true);
@@ -115,6 +122,7 @@ export function MateriaPrimaView() {
       unit: 'units',
       stock: '',
       cost_per_unit: '',
+      waste_percent: '',
     });
     setShowForm(false);
     setEditingId(null);
@@ -268,6 +276,38 @@ export function MateriaPrimaView() {
                       borderColor: 'var(--color-text)',
                     }}
                   />
+                </div>
+
+                <div>
+                  <label
+                    className='block text-sm font-medium mb-1'
+                    style={{ color: 'var(--color-text)' }}
+                  >
+                    Merma (%)
+                  </label>
+                  <input
+                    type='number'
+                    min='0'
+                    max='99'
+                    step='1'
+                    value={formData.waste_percent}
+                    onChange={(e) =>
+                      setFormData({
+                        ...formData,
+                        waste_percent: e.target.value,
+                      })
+                    }
+                    placeholder='0'
+                    className='w-full px-3 py-2 border rounded-lg'
+                    style={{
+                      backgroundColor: 'var(--color-background-accent)',
+                      color: 'var(--color-text)',
+                      borderColor: 'var(--color-text)',
+                    }}
+                  />
+                  <p className='text-xs opacity-60 mt-1'>
+                    Lo que se compra y no llega al plato. Con 25%, cada unidad usable sale más cara.
+                  </p>
                 </div>
               </div>
 
@@ -445,6 +485,10 @@ export function MateriaPrimaView() {
           ))}
         </div>
       )}
+      <PreparationsPanel
+        materiaPrima={materiaPrima}
+        onChanged={refreshProductsUsingPreparation}
+      />
     </div>
   );
 }

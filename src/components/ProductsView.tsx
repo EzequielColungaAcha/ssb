@@ -17,16 +17,53 @@ import {
 import { toast } from 'sonner';
 import { useProducts } from '../hooks/useProducts';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
-import { Product, AppSettings, db } from '../lib/indexeddb';
+import { Product, AppSettings, db, Preparation, ProductPreparation, Sale, SaleItem } from '../lib/indexeddb';
 import { formatPrice, formatNumber } from '../lib/utils';
 import {
   estimateDraftProductCost,
   isValidMarkup,
   priceFromMarkup,
 } from '../lib/pricing';
+import {
+  keptAmount,
+  marginLight,
+  preparationUnitCost,
+  priceSplit,
+  recipeLines,
+  shopSnapshot,
+  suggestedPrices,
+  targetMarginPercent,
+} from '../lib/costing';
 import { CombosView } from './CombosView';
 import { ViewLoader } from './LoadingScreen';
 import { PriceHistoryAccordion } from './PriceHistoryAccordion';
+import { KitchenCard, formatRecipeLine } from './KitchenCard';
+import { CostPanel, MarginBadge } from './CostPanel';
+import { ShopPulse } from './ShopPulse';
+
+async function replaceProductPreparations(
+  productId: string,
+  uses: Array<{ preparation_id: string; quantity: number }>
+) {
+  await db.init();
+  if (!db.hasStore('product_preparations')) return;
+  const existing = await db.getAllByIndex<ProductPreparation>(
+    'product_preparations',
+    'product_id',
+    productId
+  );
+  for (const row of existing) {
+    await db.delete('product_preparations', row.id);
+  }
+  for (const use of uses) {
+    await db.add('product_preparations', {
+      id: crypto.randomUUID(),
+      product_id: productId,
+      preparation_id: use.preparation_id,
+      quantity: use.quantity,
+    });
+  }
+}
 
 const emptyProductForm = {
   name: '',
@@ -39,6 +76,7 @@ const emptyProductForm = {
   category: 'hamburguesas',
   active: true,
   uses_materia_prima: false,
+  assembly_steps: '',
 };
 
 export function ProductsView() {
@@ -63,6 +101,9 @@ export function ProductsView() {
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formData, setFormData] = useState(emptyProductForm);
+  const [preparations, setPreparations] = useState<Preparation[]>([]);
+  const [prepUses, setPrepUses] = useState<Array<{ preparation_id: string; quantity: string }>>([]);
+  const [economics, setEconomics] = useState({ fixedRate: 0, target: 15 });
   const [materiaPrimaItems, setMateriaPrimaItems] = useState<
     Array<{
       materia_prima_id: string;
@@ -78,6 +119,39 @@ export function ProductsView() {
     }>
   >([]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      await db.init();
+      const [preps, sales, saleItems, settings] = await Promise.all([
+        db.hasStore('preparations') ? db.getAll<Preparation>('preparations') : [],
+        db.getAll<Sale>('sales'),
+        db.getAll<SaleItem>('sale_items'),
+        db.get<AppSettings>('app_settings', 'default'),
+      ]);
+      if (cancelled) return;
+      setPreparations(preps);
+      const snapshot = shopSnapshot(settings, sales, saleItems);
+      setEconomics({
+        fixedRate: snapshot.fixedRate,
+        target: settings?.target_margin_percent && settings.target_margin_percent > 0
+          ? settings.target_margin_percent
+          : 15,
+      });
+    };
+    load().catch((error) => console.error(error));
+    return () => {
+      cancelled = true;
+    };
+  }, [showForm, products.length]);
+
+  const prepCost = prepUses.reduce((sum, use) => {
+    const preparation = preparations.find((item) => item.id === use.preparation_id);
+    const quantity = parseFloat(use.quantity) || 0;
+    if (!preparation || quantity <= 0) return sum;
+    return sum + preparationUnitCost(preparation, materiaPrima) * quantity;
+  }, 0);
+
   const liveCost = useMemo(
     () =>
       estimateDraftProductCost(
@@ -85,18 +159,49 @@ export function ProductsView() {
         formData.production_cost,
         materiaPrimaItems,
         materiaPrima
-      ),
+      ) + (formData.uses_materia_prima ? prepCost : 0),
     [
       formData.uses_materia_prima,
       formData.production_cost,
       materiaPrimaItems,
       materiaPrima,
+      prepCost,
     ]
   );
 
   const markupPercent = parseFloat(formData.markup_percent);
   const computedMarkupPrice =
     formData.price_type === 'markup' ? priceFromMarkup(liveCost, markupPercent) : 0;
+  const draftPrice =
+    formData.price_type === 'markup' ? computedMarkupPrice : parseFloat(formData.price) || 0;
+  const draftMargin =
+    formData.price_type === 'markup' && isValidMarkup(markupPercent)
+      ? markupPercent
+      : economics.target;
+  const draftLines = recipeLines(
+    materiaPrimaItems.map((item, index) => ({
+      id: `draft-${index}`,
+      product_id: 'draft',
+      materia_prima_id: item.materia_prima_id,
+      quantity: parseFloat(item.quantity) || 0,
+      removable: item.removable,
+      is_variable: item.is_variable,
+      default_quantity: parseFloat(item.default_quantity) || 1,
+      linked_to: item.linked_to || undefined,
+      linked_multiplier: parseFloat(item.linked_multiplier) || undefined,
+      created_at: '',
+    })),
+    materiaPrima,
+    preparations,
+    (formData.uses_materia_prima ? prepUses : [])
+      .filter((use) => use.preparation_id)
+      .map((use, index) => ({
+        id: `prep-${index}`,
+        product_id: 'draft',
+        preparation_id: use.preparation_id,
+        quantity: parseFloat(use.quantity) || 0,
+      }))
+  );
 
   const categories = [
     { value: 'hamburguesas', label: 'Hamburguesas' },
@@ -251,6 +356,7 @@ export function ProductsView() {
           category: formData.category,
           active: formData.active,
           uses_materia_prima: usesMateriaPrima,
+          assembly_steps: formData.assembly_steps,
         } as Partial<Product>);
       } else {
         const newProduct = await addProduct({
@@ -264,8 +370,23 @@ export function ProductsView() {
           category: formData.category,
           active: formData.active,
           uses_materia_prima: usesMateriaPrima,
+          assembly_steps: formData.assembly_steps,
         });
         productId = newProduct;
+      }
+
+      if (productId) {
+        await replaceProductPreparations(
+          productId,
+          usesMateriaPrima
+            ? prepUses
+                .filter((use) => use.preparation_id && (parseFloat(use.quantity) || 0) > 0)
+                .map((use) => ({
+                  preparation_id: use.preparation_id,
+                  quantity: parseFloat(use.quantity) || 0,
+                }))
+            : []
+        );
       }
 
       if (usesMateriaPrima && productId) {
@@ -298,6 +419,7 @@ export function ProductsView() {
 
       setFormData(emptyProductForm);
       setMateriaPrimaItems([]);
+      setPrepUses([]);
       setShowForm(false);
       setEditingId(null);
       toast.success(
@@ -323,8 +445,24 @@ export function ProductsView() {
       category: product.category,
       active: product.active,
       uses_materia_prima: product.uses_materia_prima || false,
+      assembly_steps: product.assembly_steps || '',
     });
     setEditingId(product.id);
+    if (db.hasStore('product_preparations')) {
+      const uses = await db.getAllByIndex<ProductPreparation>(
+        'product_preparations',
+        'product_id',
+        product.id
+      );
+      setPrepUses(
+        uses.map((use) => ({
+          preparation_id: use.preparation_id,
+          quantity: String(use.quantity),
+        }))
+      );
+    } else {
+      setPrepUses([]);
+    }
 
     if (product.uses_materia_prima) {
       const items = await getProductMateriaPrima(product.id);
@@ -371,6 +509,7 @@ export function ProductsView() {
         category: product.category,
         active: product.active,
         uses_materia_prima: product.uses_materia_prima || false,
+        assembly_steps: product.assembly_steps,
       });
 
       if (product.uses_materia_prima && newId) {
@@ -388,6 +527,20 @@ export function ProductsView() {
           linked_multiplier: item.linked_multiplier,
         }));
         await setProductMateriaPrima(newId, mappedItems);
+        if (db.hasStore('product_preparations')) {
+          const uses = await db.getAllByIndex<ProductPreparation>(
+            'product_preparations',
+            'product_id',
+            product.id
+          );
+          await replaceProductPreparations(
+            newId,
+            uses.map((use) => ({
+              preparation_id: use.preparation_id,
+              quantity: use.quantity,
+            }))
+          );
+        }
         const cost = await calculateProductCost(newId);
         await updateProduct(newId, {
           production_cost: cost,
@@ -614,6 +767,14 @@ export function ProductsView() {
   return (
     <div className='p-6'>
       <TabSelector />
+      <ShopPulse
+        products={products}
+        materiaPrima={materiaPrima}
+        productLinks={productMPCache}
+        onApplyPrice={async (product, price) => {
+          await updateProduct(product.id, { price, price_type: 'fixed' });
+        }}
+      />
       <div className='flex justify-between items-center mb-6'>
         <div className='mb-6'>
           <h1
@@ -643,7 +804,10 @@ export function ProductsView() {
             </button>
             <button
               onClick={() => {
-                setFormData({ ...formData, category: activeCategory });
+                setFormData({ ...emptyProductForm, category: activeCategory });
+                setMateriaPrimaItems([]);
+                setPrepUses([]);
+                setEditingId(null);
                 setShowForm(true);
               }}
               className='flex items-center gap-2 px-4 py-2 rounded-lg text-white font-semibold'
@@ -1198,6 +1362,102 @@ export function ProductsView() {
                   className='block text-sm font-medium mb-2'
                   style={{ color: 'var(--color-text)' }}
                 >
+                  Pasos de armado
+                </label>
+                <textarea
+                  value={formData.assembly_steps}
+                  onChange={(event) =>
+                    setFormData({ ...formData, assembly_steps: event.target.value })
+                  }
+                  rows={4}
+                  placeholder={'Un paso por línea. Por ejemplo:\nTostar el pan 40 s\nA los 2 min dar vuelta'}
+                  className='w-full px-3 py-2 border rounded-lg'
+                  style={{
+                    backgroundColor: 'var(--color-background-accent)',
+                    color: 'var(--color-text)',
+                    borderColor: 'var(--color-text)',
+                  }}
+                />
+              </div>
+
+              {formData.uses_materia_prima && preparations.length > 0 && (
+                <div className='space-y-2'>
+                  <div className='text-sm font-medium'>Preparaciones</div>
+                  {prepUses.map((use, index) => (
+                    <div key={index} className='flex gap-2'>
+                      <select
+                        value={use.preparation_id}
+                        onChange={(event) => {
+                          const next = [...prepUses];
+                          next[index] = { ...use, preparation_id: event.target.value };
+                          setPrepUses(next);
+                        }}
+                        className='select-chevron flex-1 px-3 py-2 rounded-lg border'
+                        style={{
+                          backgroundColor: 'var(--color-background-accent)',
+                          color: 'var(--color-text)',
+                          borderColor: 'var(--color-text)',
+                        }}
+                      >
+                        <option value=''>Elegí una preparación</option>
+                        {preparations.map((preparation) => (
+                          <option key={preparation.id} value={preparation.id}>
+                            {preparation.name}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type='number'
+                        min='0'
+                        step='0.01'
+                        value={use.quantity}
+                        onChange={(event) => {
+                          const next = [...prepUses];
+                          next[index] = { ...use, quantity: event.target.value };
+                          setPrepUses(next);
+                        }}
+                        className='w-24 px-3 py-2 rounded-lg border'
+                        style={{
+                          backgroundColor: 'var(--color-background-accent)',
+                          color: 'var(--color-text)',
+                          borderColor: 'var(--color-text)',
+                        }}
+                      />
+                    </div>
+                  ))}
+                  <button
+                    type='button'
+                    onClick={() =>
+                      setPrepUses([...prepUses, { preparation_id: '', quantity: '1' }])
+                    }
+                    className='px-3 py-2 rounded-lg text-sm font-semibold'
+                    style={{ backgroundColor: 'var(--color-background-accent)', color: 'var(--color-text)' }}
+                  >
+                    Agregar preparación
+                  </button>
+                </div>
+              )}
+
+              <KitchenCard
+                name={formData.name}
+                steps={formData.assembly_steps}
+                lines={draftLines.map(formatRecipeLine)}
+              />
+              <CostPanel
+                lines={draftLines}
+                cost={liveCost}
+                price={draftPrice}
+                split={priceSplit(draftPrice, liveCost, economics.fixedRate)}
+                kept={keptAmount(draftPrice, liveCost, economics.fixedRate)}
+                suggested={suggestedPrices(liveCost, economics.fixedRate, draftMargin)}
+                status={marginLight(draftPrice, liveCost, economics.fixedRate, draftMargin)}
+              />
+
+              <div>
+                <label
+                  className='block text-sm font-medium mb-2'
+                  style={{ color: 'var(--color-text)' }}
+                >
                   Tipo de Precio
                 </label>
                 <div className='flex gap-4'>
@@ -1526,6 +1786,20 @@ export function ProductsView() {
                 >
                   {product.name}
                 </h3>
+                {product.production_cost > 0 && (
+                  <div className='mt-1'>
+                    <MarginBadge
+                      status={marginLight(
+                        product.price,
+                        product.production_cost,
+                        economics.fixedRate,
+                        targetMarginPercent(product, {
+                          target_margin_percent: economics.target,
+                        })
+                      )}
+                    />
+                  </div>
+                )}
                 <p
                   className='text-sm opacity-60 capitalize'
                   style={{ color: 'var(--color-text)' }}

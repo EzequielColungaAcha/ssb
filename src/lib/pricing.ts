@@ -1,3 +1,5 @@
+import { effectiveUnitCost } from './costing';
+
 export type DiscountType = 'percentage' | 'fixed';
 
 export function isValidMarkup(markupPercent: number): boolean {
@@ -114,7 +116,7 @@ export function estimateDraftProductCost(
   usesMateriaPrima: boolean,
   productionCost: string,
   items: DraftMateriaPrimaItem[],
-  materiaPrima: Array<{ id: string; cost_per_unit: number }>
+  materiaPrima: Array<{ id: string; cost_per_unit: number; waste_percent?: number }>
 ): number {
   if (!usesMateriaPrima) {
     return parseFloat(productionCost) || 0;
@@ -131,7 +133,7 @@ export function estimateDraftProductCost(
     const qty = item.is_variable
       ? parseFloat(item.default_quantity) || 1
       : parseFloat(item.quantity) || 0;
-    total += mp.cost_per_unit * qty;
+    total += effectiveUnitCost(mp.cost_per_unit, mp.waste_percent) * qty;
     if (item.is_variable) {
       variableDefaultQuantities.set(
         item.materia_prima_id,
@@ -149,7 +151,7 @@ export function estimateDraftProductCost(
     const linkedQty =
       parentQty * (parseFloat(item.linked_multiplier) || 0) +
       (parseFloat(item.quantity) || 0);
-    total += mp.cost_per_unit * linkedQty;
+    total += effectiveUnitCost(mp.cost_per_unit, mp.waste_percent) * linkedQty;
   }
 
   return total;

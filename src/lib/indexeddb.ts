@@ -1,5 +1,5 @@
 const DB_NAME = 'POS_DB';
-const DB_VERSION = 10;
+const DB_VERSION = 11;
 
 export interface PriceHistoryEntry {
   id: string;
@@ -17,8 +17,30 @@ export interface MateriaPrima {
   unit: 'units' | 'kg';
   stock: number;
   cost_per_unit: number;
+  waste_percent?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface PreparationItem {
+  materia_prima_id: string;
+  quantity: number;
+}
+
+export interface Preparation {
+  id: string;
+  name: string;
+  yield_quantity: number;
+  items: PreparationItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProductPreparation {
+  id: string;
+  product_id: string;
+  preparation_id: string;
+  quantity: number;
 }
 
 export interface ProductMateriaPrima {
@@ -51,6 +73,7 @@ export interface Product {
   active: boolean;
   production_cost: number;
   uses_materia_prima: boolean;
+  assembly_steps?: string;
   display_order?: number;
   created_at: string;
   updated_at: string;
@@ -163,6 +186,8 @@ export interface AppSettings {
   hidden_categories?: string[]; // e.g. ["bebidas"] — categories hidden from POS
   hide_combos?: boolean; // true => combos hidden from POS
   update_url?: string; // URL to fetch version.json for update checks (e.g. GH Pages URL)
+  monthly_fixed_costs?: number;
+  target_margin_percent?: number;
   updated_at: string;
 }
 
@@ -174,6 +199,8 @@ export interface KDSOrderItem {
   combo_name?: string | null;
   category?: string;
   variable_ingredients?: { name: string; quantity: number }[] | null;
+  assembly_steps?: string;
+  recipe_lines?: string[];
 }
 
 export interface KDSOrder {
@@ -338,6 +365,22 @@ class IndexedDBService {
           kdsStore.createIndex('created_at', 'created_at', { unique: false });
         }
 
+        if (!db.objectStoreNames.contains('preparations')) {
+          db.createObjectStore('preparations', { keyPath: 'id' });
+        }
+
+        if (!db.objectStoreNames.contains('product_preparations')) {
+          const productPreparations = db.createObjectStore('product_preparations', {
+            keyPath: 'id',
+          });
+          productPreparations.createIndex('product_id', 'product_id', {
+            unique: false,
+          });
+          productPreparations.createIndex('preparation_id', 'preparation_id', {
+            unique: false,
+          });
+        }
+
         if (!db.objectStoreNames.contains('price_history')) {
           const priceHistoryStore = db.createObjectStore('price_history', {
             keyPath: 'id',
@@ -465,6 +508,8 @@ class IndexedDBService {
       app_settings,
       kds_orders,
       price_history,
+      preparations,
+      product_preparations,
     ] = await Promise.all([
       this.getAll<Product>('products'),
       this.getAll<Sale>('sales'),
@@ -479,6 +524,10 @@ class IndexedDBService {
       this.hasStore('kds_orders') ? this.getAll<KDSOrder>('kds_orders') : [],
       this.hasStore('price_history')
         ? this.getAll<PriceHistoryEntry>('price_history')
+        : [],
+      this.hasStore('preparations') ? this.getAll<Preparation>('preparations') : [],
+      this.hasStore('product_preparations')
+        ? this.getAll<ProductPreparation>('product_preparations')
         : [],
     ]);
 
@@ -495,6 +544,8 @@ class IndexedDBService {
       app_settings,
       kds_orders,
       price_history,
+      preparations,
+      product_preparations,
     };
 
     return JSON.stringify(data, null, 2);
@@ -558,6 +609,18 @@ class IndexedDBService {
         await this.add('price_history', entry);
       }
     }
+    if (this.hasStore('preparations')) {
+      await this.clear('preparations');
+      for (const preparation of data.preparations || []) {
+        await this.add('preparations', preparation);
+      }
+    }
+    if (this.hasStore('product_preparations')) {
+      await this.clear('product_preparations');
+      for (const link of data.product_preparations || []) {
+        await this.add('product_preparations', link);
+      }
+    }
   }
 
   async resetDatabase(): Promise<void> {
@@ -579,6 +642,12 @@ class IndexedDBService {
     }
     if (this.hasStore('price_history')) {
       promises.push(this.clear('price_history'));
+    }
+    if (this.hasStore('preparations')) {
+      promises.push(this.clear('preparations'));
+    }
+    if (this.hasStore('product_preparations')) {
+      promises.push(this.clear('product_preparations'));
     }
     await Promise.all(promises);
   }
