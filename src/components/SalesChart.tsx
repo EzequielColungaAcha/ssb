@@ -1,13 +1,18 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Sale, SaleItem } from '../lib/indexeddb';
+import {
+  disambiguateChartLabels,
+  getTimeBucket,
+  type TimeFrame,
+} from '../lib/salesChartBuckets';
 import { formatPrice, formatNumber } from '../lib/utils';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid } from 'recharts';
 import { ChartContainer, ChartTooltip } from './ui/chart';
 
-type TimeFrame = 'hour' | 'day' | 'week' | 'month' | 'year';
 type ChartMode = 'sales' | 'products' | 'delivery';
 
 interface ChartDataPoint {
+  key: string;
   label: string;
   value: number;
   count: number;
@@ -24,73 +29,7 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
   const [chartData, setChartData] = useState<ChartDataPoint[]>([]);
 
   const getTimeKey = useCallback(
-    (date: Date): { key: string; sortDate: Date } => {
-      switch (timeFrame) {
-        case 'hour': {
-          const sortDate = new Date(date);
-          sortDate.setMinutes(0, 0, 0);
-          const hour = date.getHours().toString().padStart(2, '0');
-          const dateStr = date.toLocaleDateString('es-AR', {
-            day: 'numeric',
-            month: 'short',
-          });
-          return { key: `${hour}:00|${dateStr}`, sortDate };
-        }
-
-        case 'day': {
-          const sortDate = new Date(date);
-          sortDate.setHours(0, 0, 0, 0);
-          return {
-            key: date.toLocaleDateString('es-AR', {
-              month: 'short',
-              day: 'numeric',
-            }),
-            sortDate,
-          };
-        }
-
-        case 'week': {
-          const weekStart = new Date(date);
-          weekStart.setDate(date.getDate() - date.getDay());
-          weekStart.setHours(0, 0, 0, 0);
-          return {
-            key: `Sem ${weekStart.toLocaleDateString('es-AR', {
-              month: 'short',
-              day: 'numeric',
-            })}`,
-            sortDate: weekStart,
-          };
-        }
-
-        case 'month': {
-          const sortDate = new Date(date.getFullYear(), date.getMonth(), 1);
-          return {
-            key: date.toLocaleDateString('es-AR', {
-              year: 'numeric',
-              month: 'short',
-            }),
-            sortDate,
-          };
-        }
-
-        case 'year': {
-          const sortDate = new Date(date.getFullYear(), 0, 1);
-          return { key: date.getFullYear().toString(), sortDate };
-        }
-
-        default: {
-          const defaultSortDate = new Date(date);
-          defaultSortDate.setHours(0, 0, 0, 0);
-          return {
-            key: date.toLocaleDateString('es-AR', {
-              month: 'short',
-              day: 'numeric',
-            }),
-            sortDate: defaultSortDate,
-          };
-        }
-      }
-    },
+    (date: Date) => getTimeBucket(date, timeFrame),
     [timeFrame]
   );
 
@@ -101,16 +40,21 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
     }
 
     const groupedData: {
-      [key: string]: { value: number; count: number; minDate: Date };
+      [key: string]: {
+        label: string;
+        value: number;
+        count: number;
+        minDate: Date;
+      };
     } = {};
 
     if (chartMode === 'sales') {
       sales.forEach((sale) => {
         const saleDate = new Date(sale.completed_at);
-        const { key, sortDate } = getTimeKey(saleDate);
+        const { key, label, sortDate } = getTimeKey(saleDate);
 
         if (!groupedData[key]) {
-          groupedData[key] = { value: 0, count: 0, minDate: sortDate };
+          groupedData[key] = { label, value: 0, count: 0, minDate: sortDate };
         }
         groupedData[key].value += sale.total_amount;
         groupedData[key].count += 1;
@@ -139,10 +83,10 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
           processedComboInstances.add(instanceId);
         }
 
-        const { key, sortDate } = getTimeKey(saleDate);
+        const { key, label, sortDate } = getTimeKey(saleDate);
 
         if (!groupedData[key]) {
-          groupedData[key] = { value: 0, count: 0, minDate: sortDate };
+          groupedData[key] = { label, value: 0, count: 0, minDate: sortDate };
         }
         groupedData[key].value += item.quantity;
         groupedData[key].count += item.quantity;
@@ -161,14 +105,14 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
 
       deliverySales.forEach((sale) => {
         const saleDate = new Date(sale.completed_at);
-        const { key, sortDate } = getTimeKey(saleDate);
+        const { key, label, sortDate } = getTimeKey(saleDate);
 
         const scheduled = new Date(sale.scheduled_time!).getTime();
         const delivered = new Date(sale.delivered_at!).getTime();
         const diffMinutes = (delivered - scheduled) / (1000 * 60);
 
         if (!groupedData[key]) {
-          groupedData[key] = { value: 0, count: 0, minDate: sortDate };
+          groupedData[key] = { label, value: 0, count: 0, minDate: sortDate };
         }
         groupedData[key].value += diffMinutes;
         groupedData[key].count += 1;
@@ -187,17 +131,22 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
       });
     }
 
-    const sortedData = Object.entries(groupedData)
-      .map(([label, { value, count, minDate }]) => ({
-        label,
-        value,
-        count,
-        minDate,
-      }))
-      .sort((a, b) => a.minDate.getTime() - b.minDate.getTime());
+    const sortedData = disambiguateChartLabels(
+      Object.entries(groupedData)
+        .map(([key, { label, value, count, minDate }]) => ({
+          key,
+          label,
+          value,
+          count,
+          minDate,
+          sortDate: minDate,
+        }))
+        .sort((a, b) => a.minDate.getTime() - b.minDate.getTime()),
+      timeFrame
+    ).map(({ key, label, value, count }) => ({ key, label, value, count }));
 
     setChartData(sortedData);
-  }, [chartMode, getTimeKey, saleItems, sales]);
+  }, [chartMode, getTimeKey, saleItems, sales, timeFrame]);
 
   const timeFrameButtons: { value: TimeFrame; label: string }[] = [
     { value: 'hour', label: 'H' },
@@ -336,15 +285,18 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
                 vertical={false}
               />
               <XAxis
-                dataKey='label'
+                dataKey='key'
                 stroke='var(--color-text)'
                 opacity={0.5}
                 fontSize={12}
                 tickLine={false}
                 axisLine={false}
                 tick={({ x, y, payload }) => {
-                  if (timeFrame === 'hour' && payload.value.includes('|')) {
-                    const [hour, date] = payload.value.split('|');
+                  const tickLabel =
+                    chartData.find((point) => point.key === payload.value)
+                      ?.label ?? String(payload.value);
+                  if (timeFrame === 'hour' && tickLabel.includes('|')) {
+                    const [hour, date] = tickLabel.split('|');
                     return (
                       <g transform={`translate(${x},${y})`}>
                         <text
@@ -384,7 +336,7 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
                         opacity={0.5}
                         fontSize={12}
                       >
-                        {payload.value}
+                        {tickLabel}
                       </text>
                     </g>
                   );
@@ -414,11 +366,12 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
                   const dataPoint = payload[0].payload;
                   const value = dataPoint.value;
                   const count = dataPoint.count;
+                  const tooltipLabel = String(dataPoint.label ?? label);
 
                   // Format label for hour view (split "14:00|11 dic" into two lines)
-                  const displayLabel = label.includes('|')
-                    ? label.replace('|', ' - ')
-                    : label;
+                  const displayLabel = tooltipLabel.includes('|')
+                    ? tooltipLabel.replace('|', ' - ')
+                    : tooltipLabel;
 
                   return (
                     <div className='rounded-lg border border-border/50 bg-background px-2.5 py-1.5 text-xs shadow-xl'>

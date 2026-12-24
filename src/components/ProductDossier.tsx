@@ -18,7 +18,12 @@ import {
   Sale,
   SaleItem,
 } from '../lib/indexeddb';
-import { DateRange, isSingleDayRange, resolveDateRange } from '../lib/dateFilter';
+import {
+  DateRange,
+  businessDayDate,
+  isSingleDayRange,
+  resolveDateRange,
+} from '../lib/dateFilter';
 import {
   alignSeries,
   historyStepPoints,
@@ -58,9 +63,10 @@ function bucketOf(date: Date, hourly: boolean): { key: string; label: string } {
       label: `${String(date.getHours()).padStart(2, '0')}:00`,
     };
   }
+  const businessDate = businessDayDate(date);
   return {
-    key: `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`,
-    label: `${String(date.getDate()).padStart(2, '0')}/${String(date.getMonth() + 1).padStart(2, '0')}`,
+    key: `${businessDate.getFullYear()}-${businessDate.getMonth()}-${businessDate.getDate()}`,
+    label: `${String(businessDate.getDate()).padStart(2, '0')}/${String(businessDate.getMonth() + 1).padStart(2, '0')}`,
   };
 }
 

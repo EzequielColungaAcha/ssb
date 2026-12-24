@@ -13,6 +13,7 @@ import { useProducts } from '../hooks/useProducts';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
 import { db, SaleItem, ProductMateriaPrima } from '../lib/indexeddb';
 import { formatPrice, formatNumber } from '../lib/utils';
+import { resolveDateRange } from '../lib/dateFilter';
 import { SalesChart } from './SalesChart';
 import { ProductDossier } from './ProductDossier';
 import { ViewLoader } from './LoadingScreen';
@@ -49,94 +50,17 @@ export function MetricsView() {
 
   const filterSalesByDate = useCallback(
     (salesToFilter: typeof sales) => {
-      if (dateFilter === 'all') return salesToFilter;
-
-      const now = new Date();
-      let filterStartDate: Date;
-      let filterEndDate: Date;
-
-      if (dateFilter === 'specific') {
-        if (!specificDate) return salesToFilter;
-        const [year, month, day] = specificDate.split('-').map(Number);
-        filterStartDate = new Date(year, month - 1, day, 0, 0, 0, 0);
-        filterEndDate = new Date(year, month - 1, day, 23, 59, 59, 999);
-      } else if (dateFilter === 'custom') {
-        if (!startDate || !endDate) return salesToFilter;
-        const [startYear, startMonth, startDay] = startDate
-          .split('-')
-          .map(Number);
-        const [endYear, endMonth, endDay] = endDate.split('-').map(Number);
-        filterStartDate = new Date(
-          startYear,
-          startMonth - 1,
-          startDay,
-          0,
-          0,
-          0,
-          0
-        );
-        filterEndDate = new Date(
-          endYear,
-          endMonth - 1,
-          endDay,
-          23,
-          59,
-          59,
-          999
-        );
-      } else {
-        switch (dateFilter) {
-          case 'today':
-            filterStartDate = new Date(now);
-            filterStartDate.setHours(0, 0, 0, 0);
-            filterEndDate = new Date(now);
-            filterEndDate.setHours(23, 59, 59, 999);
-            break;
-          case 'yesterday':
-            filterStartDate = new Date(now);
-            filterStartDate.setDate(filterStartDate.getDate() - 1);
-            filterStartDate.setHours(0, 0, 0, 0);
-            filterEndDate = new Date(filterStartDate);
-            filterEndDate.setHours(23, 59, 59, 999);
-            break;
-          case 'last7':
-            filterStartDate = new Date(now);
-            filterStartDate.setDate(filterStartDate.getDate() - 6);
-            filterStartDate.setHours(0, 0, 0, 0);
-            filterEndDate = new Date(now);
-            filterEndDate.setHours(23, 59, 59, 999);
-            break;
-          case 'last30':
-            filterStartDate = new Date(now);
-            filterStartDate.setDate(filterStartDate.getDate() - 29);
-            filterStartDate.setHours(0, 0, 0, 0);
-            filterEndDate = new Date(now);
-            filterEndDate.setHours(23, 59, 59, 999);
-            break;
-          case 'thisMonth':
-            filterStartDate = new Date(now.getFullYear(), now.getMonth(), 1);
-            filterStartDate.setHours(0, 0, 0, 0);
-            filterEndDate = new Date(now);
-            filterEndDate.setHours(23, 59, 59, 999);
-            break;
-          case 'lastMonth':
-            filterStartDate = new Date(
-              now.getFullYear(),
-              now.getMonth() - 1,
-              1
-            );
-            filterStartDate.setHours(0, 0, 0, 0);
-            filterEndDate = new Date(now.getFullYear(), now.getMonth(), 0);
-            filterEndDate.setHours(23, 59, 59, 999);
-            break;
-          default:
-            return salesToFilter;
-        }
-      }
+      const range = resolveDateRange({
+        dateFilter,
+        startDate,
+        endDate,
+        specificDate,
+      });
+      if (!range) return salesToFilter;
 
       return salesToFilter.filter((sale) => {
         const saleDate = new Date(sale.completed_at);
-        return saleDate >= filterStartDate && saleDate <= filterEndDate;
+        return saleDate >= range.start && saleDate <= range.end;
       });
     },
     [dateFilter, endDate, specificDate, startDate]
@@ -476,7 +400,7 @@ export function MetricsView() {
         </h1>
         <p className='opacity-60 mt-2' style={{ color: 'var(--color-text)' }}>
           Analizá el rendimiento de tu negocio con métricas detalladas y
-          reportes visuales
+          reportes visuales. El día va de 8:00 a 8:00.
         </p>
         <div className='flex flex-wrap items-center gap-3'>
           <div className='flex items-center gap-2'>
