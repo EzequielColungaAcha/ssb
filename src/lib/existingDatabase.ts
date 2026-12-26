@@ -87,6 +87,38 @@ export function businessesOfferedOnBootError<T extends { id: string }>(
   return businesses.filter((business) => business.id !== failedActiveId);
 }
 
+export function shouldOfferUnrecoverableDelete(input: {
+  failedAttempts: number;
+  blocked: boolean;
+  knownBusiness: boolean;
+  openFailed: boolean;
+}): boolean {
+  return (
+    input.openFailed &&
+    input.knownBusiness &&
+    !input.blocked &&
+    input.failedAttempts >= 2
+  );
+}
+
+export function countOpenFailure(input: {
+  previous: { id: string | null; count: number };
+  attemptedBusinessId: string | null;
+  openFailed: boolean;
+  blocked: boolean;
+}): { id: string | null; count: number } {
+  if (!input.openFailed || !input.attemptedBusinessId || input.blocked) {
+    return input.previous;
+  }
+  if (input.previous.id === input.attemptedBusinessId) {
+    return {
+      id: input.attemptedBusinessId,
+      count: input.previous.count + 1,
+    };
+  }
+  return { id: input.attemptedBusinessId, count: 1 };
+}
+
 const unresolvedBlockedOpens = new Map<string, number>();
 
 export function blockedDatabaseOpenMessage(name: string): string {

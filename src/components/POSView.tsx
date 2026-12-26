@@ -470,6 +470,9 @@ export function POSView() {
   const kdsWsRef = useRef<WebSocket | null>(null);
   const kdsWsReconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const finishedOrdersRef = useRef<Set<string>>(new Set());
+  const showKdsPanelRef = useRef(false);
+  showKdsPanelRef.current = showKdsPanel;
+  const kdsWatchingRef = useRef(false);
 
   // KDS inline ingredient editing state
   const [kdsEditingIngredients, setKdsEditingIngredients] = useState<{
@@ -1384,6 +1387,7 @@ export function POSView() {
           status: 'pending',
         } as KDSOrder;
         await db.put('kds_orders', localOrder);
+        await fetchKdsOrders();
       } else {
         // Server mode — POST to remote KDS
         if (!settings?.kds_url) return;
@@ -1394,6 +1398,8 @@ export function POSView() {
         });
         if (!response.ok) {
           console.error('Failed to send order to KDS:', response.statusText);
+        } else {
+          await fetchKdsOrders();
         }
       }
     } catch (error) {
@@ -1483,13 +1489,17 @@ export function POSView() {
           response.status,
           response.statusText
         );
-        toast.error(`Error al cargar pedidos: ${response.status}`);
+        if (showKdsPanelRef.current) {
+          toast.error(`Error al cargar pedidos: ${response.status}`);
+        }
       }
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       console.error('Error fetching KDS orders:', errorMessage, error);
-      toast.error(`Error de conexión con KDS: ${errorMessage}`);
+      if (showKdsPanelRef.current) {
+        toast.error(`Error de conexión con KDS: ${errorMessage}`);
+      }
     }
   }, []);
 
@@ -1601,8 +1611,8 @@ export function POSView() {
         console.log('KDS WebSocket disconnected');
         kdsWsRef.current = null;
         setKdsConnectionStatus('disconnected');
-        // Attempt to reconnect after 3 seconds if panel is still open
-        if (showKdsPanel) {
+        // Attempt to reconnect after 3 seconds while the POS is still watching orders
+        if (kdsWatchingRef.current) {
           kdsWsReconnectRef.current = setTimeout(() => {
             connectKdsWebSocket();
           }, 3000);
@@ -1618,7 +1628,7 @@ export function POSView() {
     } catch (error) {
       console.error('Error creating KDS WebSocket:', error);
     }
-  }, [showKdsPanel]);
+  }, []);
 
   const updateKdsOrderStatus = async (
     orderId: string,
@@ -3088,24 +3098,26 @@ export function POSView() {
     calculateComboStock();
   }, [activeCombos, products, productStocks]);
 
-  // KDS WebSocket and polling when panel is open
+  // Keep the KDS order count current while the POS is open
   useEffect(() => {
-    if (showKdsPanel) {
-      // Initial fetch
-      fetchKdsOrders();
+    if (kdsMode === 'off') {
+      kdsWatchingRef.current = false;
+      setKdsOrders([]);
+      return;
+    }
 
-      if (kdsMode === 'server') {
-        // Connect WebSocket for real-time updates (server only)
-        connectKdsWebSocket();
-        // Keep polling as fallback (reduced frequency since we have WebSocket)
-        kdsPollingRef.current = setInterval(fetchKdsOrders, 10000);
-      } else if (kdsMode === 'local') {
-        // Local mode: poll at a reasonable interval (no WebSocket)
-        kdsPollingRef.current = setInterval(fetchKdsOrders, 3000);
-      }
+    kdsWatchingRef.current = true;
+    fetchKdsOrders();
+
+    if (kdsMode === 'server') {
+      connectKdsWebSocket();
+      kdsPollingRef.current = setInterval(fetchKdsOrders, 10000);
+    } else if (kdsMode === 'local') {
+      kdsPollingRef.current = setInterval(fetchKdsOrders, 3000);
     }
 
     return () => {
+      kdsWatchingRef.current = false;
       // Clean up polling
       if (kdsPollingRef.current) {
         clearInterval(kdsPollingRef.current);
@@ -3124,7 +3136,7 @@ export function POSView() {
         kdsWsReconnectRef.current = null;
       }
     };
-  }, [showKdsPanel, kdsMode, fetchKdsOrders, connectKdsWebSocket]);
+  }, [kdsMode, fetchKdsOrders, connectKdsWebSocket]);
 
   // Focus address input when editing modal opens
   useEffect(() => {
@@ -3132,6 +3144,10 @@ export function POSView() {
       kdsAddressInputRef.current.focus();
     }
   }, [kdsEditingAddress]);
+
+  const activeKdsCount = kdsOrders.filter(
+    (order) => order.status === 'pending' || order.status === 'on_delivery'
+  ).length;
 
   if (loading) return <ViewLoader />;
 
@@ -3215,10 +3231,25 @@ export function POSView() {
                   <button
                     type='button'
                     onClick={() => setShowKdsPanel(true)}
-                    className='p-2 transition-transform'
-                    aria-label='Ver pedidos KDS'
+                    className='relative p-2 transition-transform'
+                    aria-label={
+                      activeKdsCount > 0
+                        ? `Ver pedidos KDS, ${activeKdsCount} pedidos`
+                        : 'Ver pedidos KDS'
+                    }
                   >
                     <Eye size={20} style={{ color: 'var(--color-accent)' }} />
+                    {activeKdsCount > 0 && (
+                      <span
+                        className='absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full text-[10px] font-bold leading-4 text-center'
+                        style={{
+                          backgroundColor: 'var(--color-primary)',
+                          color: 'var(--color-on-primary, #fff)',
+                        }}
+                      >
+                        {activeKdsCount}
+                      </span>
+                    )}
                   </button>
                 )}
               </div>

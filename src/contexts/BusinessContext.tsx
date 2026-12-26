@@ -11,11 +11,16 @@ import { db } from '../lib/indexeddb';
 import {
   BusinessRecord,
   activateBusiness,
+  deleteBusiness,
   ensureActiveBusiness,
   getActiveBusiness,
   listBusinesses,
 } from '../lib/businessRegistry';
-import { businessesOfferedOnBootError } from '../lib/existingDatabase';
+import {
+  businessesOfferedOnBootError,
+  countOpenFailure,
+  shouldOfferUnrecoverableDelete,
+} from '../lib/existingDatabase';
 import { LoadingScreen } from '../components/LoadingScreen';
 import { CreateBusinessForm } from '../components/CreateBusinessForm';
 
@@ -38,61 +43,109 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
     []
   );
   const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const [failedBusiness, setFailedBusiness] = useState<BusinessRecord | null>(
+    null
+  );
+  const [offerDelete, setOfferDelete] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmText, setConfirmText] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const bootIdRef = useRef(0);
+  const failedBootRef = useRef<{ id: string | null; count: number }>({
+    id: null,
+    count: 0,
+  });
 
   const boot = useCallback(async () => {
     const bootId = ++bootIdRef.current;
     let failedActiveId: string | null = null;
+    let openFailed = false;
     setBooting(true);
     setBootError(null);
     setEscapeBusinesses([]);
     setSwitchingId(null);
+    setOfferDelete(false);
+    setConfirmDelete(false);
+    setConfirmText('');
+    setDeleteError(null);
     try {
       const active = await ensureActiveBusiness();
       if (bootId !== bootIdRef.current) return;
       if (!active) {
         setBusiness(null);
         setBusinesses([]);
+        setFailedBusiness(null);
         activeIdRef.current = null;
+        failedBootRef.current = { id: null, count: 0 };
         return;
       }
       failedActiveId = active.id;
-      await db.init(active.dbName);
+      try {
+        await db.init(active.dbName);
+      } catch (openError) {
+        openFailed = true;
+        throw openError;
+      }
       if (bootId !== bootIdRef.current) return;
       activeIdRef.current = active.id;
       setBusiness(active);
+      setFailedBusiness(null);
+      failedBootRef.current = { id: null, count: 0 };
       const rows = await listBusinesses();
       if (bootId !== bootIdRef.current) return;
       setBusinesses(rows);
     } catch (error) {
       if (bootId !== bootIdRef.current) return;
       console.error('Error al abrir el negocio activo:', error);
+      const blocked =
+        error instanceof Error && error.message.includes('está bloqueada');
       setBusiness(null);
       setBootError(
         error instanceof Error && error.message.startsWith('No se encontró la base')
           ? 'No se encontró la base del negocio. No se creó una base vacía de reemplazo.'
-          : error instanceof Error && error.message.includes('está bloqueada')
+          : blocked
             ? 'La base del negocio está bloqueada por otra conexión.'
             : 'No se pudo abrir el negocio.'
       );
       try {
         const rows = await listBusinesses();
         if (bootId !== bootIdRef.current) return;
-        let activeId = failedActiveId;
-        if (!activeId) {
+        let navigationId = failedActiveId;
+        if (!navigationId) {
           const active = await getActiveBusiness();
           if (bootId !== bootIdRef.current) return;
-          activeId = active?.id ?? null;
+          navigationId = active?.id ?? null;
         }
-        setEscapeBusinesses(businessesOfferedOnBootError(rows, activeId));
+        setEscapeBusinesses(businessesOfferedOnBootError(rows, navigationId));
+        const failed = openFailed
+          ? (rows.find((item) => item.id === failedActiveId) ?? null)
+          : null;
+        setFailedBusiness(failed);
+        failedBootRef.current = countOpenFailure({
+          previous: failedBootRef.current,
+          attemptedBusinessId: failedActiveId,
+          openFailed,
+          blocked,
+        });
+        setOfferDelete(
+          shouldOfferUnrecoverableDelete({
+            failedAttempts: failedBootRef.current.count,
+            blocked,
+            knownBusiness: Boolean(failed),
+            openFailed,
+          })
+        );
       } catch (listError) {
         if (bootId !== bootIdRef.current) return;
         console.error(
           'No se pudieron leer los negocios registrados:',
           listError
         );
+        setFailedBusiness(null);
         setEscapeBusinesses([]);
+        setOfferDelete(false);
       }
     } finally {
       if (bootId === bootIdRef.current) setBooting(false);
@@ -108,6 +161,26 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
       setSwitchingId(null);
     }
   }, []);
+
+  const handleDeleteFailedBusiness = useCallback(async () => {
+    if (
+      !failedBusiness ||
+      confirmText !== failedBusiness.name ||
+      deleting ||
+      switchingId
+    ) {
+      return;
+    }
+    try {
+      setDeleting(true);
+      setDeleteError(null);
+      await deleteBusiness(failedBusiness.id);
+    } catch (error) {
+      console.error('No se pudo eliminar el negocio:', error);
+      setDeleteError('No se pudo eliminar el negocio');
+      setDeleting(false);
+    }
+  }, [confirmText, deleting, failedBusiness, switchingId]);
 
   useEffect(() => {
     void boot();
@@ -133,6 +206,10 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
   if (booting) return <LoadingScreen />;
 
   if (bootError) {
+    const busy = switchingId !== null || deleting;
+    const matches =
+      failedBusiness !== null && confirmText === failedBusiness.name;
+
     return (
       <div
         className='min-h-screen flex items-center justify-center p-6'
@@ -155,7 +232,7 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
           <button
             type='button'
             onClick={() => void boot()}
-            disabled={switchingId !== null}
+            disabled={busy}
             className='w-full px-4 py-3 rounded-lg font-semibold disabled:opacity-50'
             style={{
               backgroundColor: 'var(--color-primary)',
@@ -173,7 +250,7 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
                 <button
                   key={item.id}
                   type='button'
-                  disabled={switchingId !== null}
+                  disabled={busy}
                   onClick={() => void openEscapeBusiness(item.id)}
                   className='w-full flex items-center gap-2 px-3 py-2 rounded-lg text-left disabled:opacity-50'
                   style={{
@@ -189,6 +266,81 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
                   </span>
                 </button>
               ))}
+            </div>
+          )}
+          {offerDelete && failedBusiness && (
+            <div className='mt-4 space-y-3'>
+              {!confirmDelete ? (
+                <button
+                  type='button'
+                  disabled={busy}
+                  onClick={() => setConfirmDelete(true)}
+                  className='w-full px-4 py-3 rounded-lg font-semibold disabled:opacity-50'
+                  style={{
+                    backgroundColor: '#dc2626',
+                    color: '#fff',
+                  }}
+                >
+                  Eliminar {failedBusiness.name}
+                </button>
+              ) : (
+                <div className='space-y-3'>
+                  <p className='text-sm'>
+                    Esto borra {failedBusiness.name} y lo que haya quedado de
+                    ese negocio. No se puede deshacer.
+                  </p>
+                  <p className='text-sm'>
+                    Escribí <strong>{failedBusiness.name}</strong> para
+                    confirmar:
+                  </p>
+                  <input
+                    type='text'
+                    value={confirmText}
+                    onChange={(event) => setConfirmText(event.target.value)}
+                    placeholder={failedBusiness.name}
+                    disabled={deleting}
+                    className='w-full rounded-lg px-3 py-2 border'
+                    style={{
+                      backgroundColor: 'var(--color-background)',
+                      color: 'var(--color-text)',
+                      borderColor: 'var(--color-background-accent)',
+                    }}
+                  />
+                  {deleteError && (
+                    <p className='text-sm text-red-600'>{deleteError}</p>
+                  )}
+                  <div className='flex gap-2'>
+                    <button
+                      type='button'
+                      onClick={() => void handleDeleteFailedBusiness()}
+                      disabled={!matches || deleting || switchingId !== null}
+                      className='flex-1 px-4 py-3 rounded-lg font-semibold disabled:opacity-50'
+                      style={{
+                        backgroundColor: '#dc2626',
+                        color: '#fff',
+                      }}
+                    >
+                      {deleting ? 'Eliminando...' : 'Eliminar negocio'}
+                    </button>
+                    <button
+                      type='button'
+                      disabled={deleting}
+                      onClick={() => {
+                        setConfirmDelete(false);
+                        setConfirmText('');
+                        setDeleteError(null);
+                      }}
+                      className='px-4 py-3 rounded-lg font-semibold disabled:opacity-50'
+                      style={{
+                        backgroundColor: 'var(--color-background-accent)',
+                        color: 'var(--color-text)',
+                      }}
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

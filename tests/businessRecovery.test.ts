@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   businessesOfferedOnBootError,
+  countOpenFailure,
+  shouldOfferUnrecoverableDelete,
   chooseActiveBusinessId,
   chooseRecoveredActiveDbName,
   dbNameFromPendingMarkerId,
@@ -107,6 +109,69 @@ describe('business recovery selection', () => {
       ['original', 'broken']
     );
     assert.deepEqual(businessesOfferedOnBootError([], 'broken'), []);
+  });
+
+  it('offers delete only after a retry still cannot open a known unblocked business', () => {
+    assert.equal(
+      shouldOfferUnrecoverableDelete({
+        failedAttempts: 1,
+        blocked: false,
+        knownBusiness: true,
+        openFailed: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldOfferUnrecoverableDelete({
+        failedAttempts: 2,
+        blocked: false,
+        knownBusiness: true,
+        openFailed: true,
+      }),
+      true
+    );
+    assert.equal(
+      shouldOfferUnrecoverableDelete({
+        failedAttempts: 2,
+        blocked: true,
+        knownBusiness: true,
+        openFailed: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldOfferUnrecoverableDelete({
+        failedAttempts: 2,
+        blocked: false,
+        knownBusiness: false,
+        openFailed: true,
+      }),
+      false
+    );
+  });
+
+  it('does not offer delete after repeated registry failures with a healthy fallback store', () => {
+    let state = { id: null as string | null, count: 0 };
+    const fallbackStoreId = 'healthy-store';
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      state = countOpenFailure({
+        previous: state,
+        attemptedBusinessId: null,
+        openFailed: false,
+        blocked: false,
+      });
+      assert.equal(state.count, 0);
+      assert.equal(
+        shouldOfferUnrecoverableDelete({
+          failedAttempts: state.count,
+          blocked: false,
+          knownBusiness: Boolean(fallbackStoreId),
+          openFailed: false,
+        }),
+        false
+      );
+    }
   });
 
   it('rejects a retry while a blocked open for that database is still pending', () => {
