@@ -1,5 +1,108 @@
-const DB_NAME = 'POS_DB';
-const DB_VERSION = 10;
+import { openRegisteredBusinessDatabase } from './existingDatabase';
+
+export const DB_VERSION = 10;
+
+export function ensureBusinessStores(database: IDBDatabase): void {
+  if (!database.objectStoreNames.contains('products')) {
+    const productStore = database.createObjectStore('products', {
+      keyPath: 'id',
+    });
+    productStore.createIndex('category', 'category', { unique: false });
+    productStore.createIndex('name', 'name', { unique: false });
+  }
+
+  if (!database.objectStoreNames.contains('sales')) {
+    const salesStore = database.createObjectStore('sales', { keyPath: 'id' });
+    salesStore.createIndex('completed_at', 'completed_at', {
+      unique: false,
+    });
+    salesStore.createIndex('sale_number', 'sale_number', {
+      unique: true,
+    });
+  }
+
+  if (!database.objectStoreNames.contains('sale_items')) {
+    const saleItemsStore = database.createObjectStore('sale_items', {
+      keyPath: 'id',
+    });
+    saleItemsStore.createIndex('sale_id', 'sale_id', { unique: false });
+  }
+
+  if (!database.objectStoreNames.contains('cash_drawer')) {
+    const drawerStore = database.createObjectStore('cash_drawer', {
+      keyPath: 'id',
+    });
+    drawerStore.createIndex('denomination', 'denomination', {
+      unique: true,
+    });
+  }
+
+  if (!database.objectStoreNames.contains('cash_movements')) {
+    const movementsStore = database.createObjectStore('cash_movements', {
+      keyPath: 'id',
+    });
+    movementsStore.createIndex('created_at', 'created_at', {
+      unique: false,
+    });
+    movementsStore.createIndex('sale_id', 'sale_id', { unique: false });
+  }
+
+  if (!database.objectStoreNames.contains('logo_config')) {
+    database.createObjectStore('logo_config', { keyPath: 'id' });
+  }
+
+  if (!database.objectStoreNames.contains('materia_prima')) {
+    const materiaPrimaStore = database.createObjectStore('materia_prima', {
+      keyPath: 'id',
+    });
+    materiaPrimaStore.createIndex('name', 'name', { unique: false });
+  }
+
+  if (!database.objectStoreNames.contains('product_materia_prima')) {
+    const productMateriaPrimaStore = database.createObjectStore(
+      'product_materia_prima',
+      {
+        keyPath: 'id',
+      }
+    );
+    productMateriaPrimaStore.createIndex('product_id', 'product_id', {
+      unique: false,
+    });
+    productMateriaPrimaStore.createIndex(
+      'materia_prima_id',
+      'materia_prima_id',
+      { unique: false }
+    );
+  }
+
+  if (!database.objectStoreNames.contains('app_settings')) {
+    database.createObjectStore('app_settings', { keyPath: 'id' });
+  }
+
+  if (!database.objectStoreNames.contains('combos')) {
+    const combosStore = database.createObjectStore('combos', { keyPath: 'id' });
+    combosStore.createIndex('name', 'name', { unique: false });
+    combosStore.createIndex('active', 'active', { unique: false });
+  }
+
+  if (!database.objectStoreNames.contains('kds_orders')) {
+    const kdsStore = database.createObjectStore('kds_orders', { keyPath: 'id' });
+    kdsStore.createIndex('status', 'status', { unique: false });
+    kdsStore.createIndex('created_at', 'created_at', { unique: false });
+  }
+
+  if (!database.objectStoreNames.contains('price_history')) {
+    const priceHistoryStore = database.createObjectStore('price_history', {
+      keyPath: 'id',
+    });
+    priceHistoryStore.createIndex('entity_id', 'entity_id', {
+      unique: false,
+    });
+    priceHistoryStore.createIndex('entity_type', 'entity_type', {
+      unique: false,
+    });
+  }
+}
 
 export interface PriceHistoryEntry {
   id: string;
@@ -221,9 +324,13 @@ class IndexedDBService {
   private db: IDBDatabase | null = null;
   private isInitialized = false;
   private currentName: string | null = null;
+  private lastOpenedName: string | null = null;
 
   async init(name?: string): Promise<void> {
-    const target = name ?? this.currentName ?? DB_NAME;
+    const target = name ?? this.currentName ?? this.lastOpenedName;
+    if (!target) {
+      throw new Error('No hay una base de negocio abierta');
+    }
     if (this.isInitialized && this.db && this.currentName === target) return;
 
     if (this.db) {
@@ -237,121 +344,15 @@ class IndexedDBService {
       throw new Error('IndexedDB is not available in this environment');
     }
 
-    return new Promise((resolve, reject) => {
-      const request = indexedDB.open(target, DB_VERSION);
-
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => {
-        this.db = request.result;
-        this.currentName = target;
-        this.isInitialized = true;
-        resolve();
-      };
-
-      request.onupgradeneeded = (event) => {
-        const db = (event.target as IDBOpenDBRequest).result;
-
-        if (!db.objectStoreNames.contains('products')) {
-          const productStore = db.createObjectStore('products', {
-            keyPath: 'id',
-          });
-          productStore.createIndex('category', 'category', { unique: false });
-          productStore.createIndex('name', 'name', { unique: false });
-        }
-
-        if (!db.objectStoreNames.contains('sales')) {
-          const salesStore = db.createObjectStore('sales', { keyPath: 'id' });
-          salesStore.createIndex('completed_at', 'completed_at', {
-            unique: false,
-          });
-          salesStore.createIndex('sale_number', 'sale_number', {
-            unique: true,
-          });
-        }
-
-        if (!db.objectStoreNames.contains('sale_items')) {
-          const saleItemsStore = db.createObjectStore('sale_items', {
-            keyPath: 'id',
-          });
-          saleItemsStore.createIndex('sale_id', 'sale_id', { unique: false });
-        }
-
-        if (!db.objectStoreNames.contains('cash_drawer')) {
-          const drawerStore = db.createObjectStore('cash_drawer', {
-            keyPath: 'id',
-          });
-          drawerStore.createIndex('denomination', 'denomination', {
-            unique: true,
-          });
-        }
-
-        if (!db.objectStoreNames.contains('cash_movements')) {
-          const movementsStore = db.createObjectStore('cash_movements', {
-            keyPath: 'id',
-          });
-          movementsStore.createIndex('created_at', 'created_at', {
-            unique: false,
-          });
-          movementsStore.createIndex('sale_id', 'sale_id', { unique: false });
-        }
-
-        if (!db.objectStoreNames.contains('logo_config')) {
-          db.createObjectStore('logo_config', { keyPath: 'id' });
-        }
-
-        if (!db.objectStoreNames.contains('materia_prima')) {
-          const materiaPrimaStore = db.createObjectStore('materia_prima', {
-            keyPath: 'id',
-          });
-          materiaPrimaStore.createIndex('name', 'name', { unique: false });
-        }
-
-        if (!db.objectStoreNames.contains('product_materia_prima')) {
-          const productMateriaPrimaStore = db.createObjectStore(
-            'product_materia_prima',
-            {
-              keyPath: 'id',
-            }
-          );
-          productMateriaPrimaStore.createIndex('product_id', 'product_id', {
-            unique: false,
-          });
-          productMateriaPrimaStore.createIndex(
-            'materia_prima_id',
-            'materia_prima_id',
-            { unique: false }
-          );
-        }
-
-        if (!db.objectStoreNames.contains('app_settings')) {
-          db.createObjectStore('app_settings', { keyPath: 'id' });
-        }
-
-        if (!db.objectStoreNames.contains('combos')) {
-          const combosStore = db.createObjectStore('combos', { keyPath: 'id' });
-          combosStore.createIndex('name', 'name', { unique: false });
-          combosStore.createIndex('active', 'active', { unique: false });
-        }
-
-        if (!db.objectStoreNames.contains('kds_orders')) {
-          const kdsStore = db.createObjectStore('kds_orders', { keyPath: 'id' });
-          kdsStore.createIndex('status', 'status', { unique: false });
-          kdsStore.createIndex('created_at', 'created_at', { unique: false });
-        }
-
-        if (!db.objectStoreNames.contains('price_history')) {
-          const priceHistoryStore = db.createObjectStore('price_history', {
-            keyPath: 'id',
-          });
-          priceHistoryStore.createIndex('entity_id', 'entity_id', {
-            unique: false,
-          });
-          priceHistoryStore.createIndex('entity_type', 'entity_type', {
-            unique: false,
-          });
-        }
-      };
-    });
+    const database = await openRegisteredBusinessDatabase(
+      target,
+      DB_VERSION,
+      ensureBusinessStores
+    );
+    this.db = database;
+    this.currentName = target;
+    this.lastOpenedName = target;
+    this.isInitialized = true;
   }
 
   close(): void {

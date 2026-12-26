@@ -1,7 +1,13 @@
 import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { createBusiness, suggestAcronym } from '../lib/businessRegistry';
 
-export function CreateBusinessForm() {
+export function CreateBusinessForm({
+  onBack,
+  onSavingChange,
+}: {
+  onBack?: () => void;
+  onSavingChange?: (saving: boolean) => void;
+}) {
   const [name, setName] = useState('');
   const [acronym, setAcronym] = useState('');
   const [acronymTouched, setAcronymTouched] = useState(false);
@@ -9,6 +15,11 @@ export function CreateBusinessForm() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const updateSaving = (next: boolean) => {
+    setSaving(next);
+    onSavingChange?.(next);
+  };
 
   const handleName = (value: string) => {
     setName(value);
@@ -30,7 +41,7 @@ export function CreateBusinessForm() {
     if (!name.trim() || saving) return;
 
     try {
-      setSaving(true);
+      updateSaving(true);
       setError(null);
       await createBusiness({
         name,
@@ -41,7 +52,7 @@ export function CreateBusinessForm() {
     } catch (err) {
       console.error(err);
       setError('No se pudo crear el negocio');
-      setSaving(false);
+      updateSaving(false);
     }
   };
 
@@ -119,6 +130,20 @@ export function CreateBusinessForm() {
       >
         {saving ? 'Creando...' : 'Crear negocio'}
       </button>
+      {onBack && (
+        <button
+          type='button'
+          onClick={onBack}
+          disabled={saving}
+          className='w-full px-4 py-3 rounded-lg font-semibold disabled:opacity-50'
+          style={{
+            backgroundColor: 'var(--color-background-accent)',
+            color: 'var(--color-text)',
+          }}
+        >
+          Volver
+        </button>
+      )}
     </form>
   );
 }

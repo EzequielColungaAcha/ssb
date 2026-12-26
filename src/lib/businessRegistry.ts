@@ -1,8 +1,25 @@
-import { db, LogoConfig } from './indexeddb';
+import {
+  DB_VERSION,
+  LogoConfig,
+  db,
+  ensureBusinessStores,
+} from './indexeddb';
+import {
+  LEGACY_DB_NAME,
+  chooseActiveBusinessId,
+  chooseRecoveredActiveDbName,
+  createBusinessDatabase,
+  dbNameFromPendingMarkerId,
+  hasBusinessSchema,
+  isRecoverableDatabaseName,
+  openExistingDatabase,
+  pendingMarkerId,
+  selectRecoverableCandidates,
+  transactionComplete,
+} from './existingDatabase';
 
 const REGISTRY_NAME = 'POS_REGISTRY';
 const REGISTRY_VERSION = 1;
-const LEGACY_DB_NAME = 'POS_DB';
 const ACTIVE_ID = 'active';
 
 export interface BusinessRecord {
@@ -17,6 +34,13 @@ export interface BusinessRecord {
 interface ActivePointer {
   id: typeof ACTIVE_ID;
   business_id: string;
+}
+
+interface PendingCreation {
+  id: string;
+  dbName: string;
+  business_id: string;
+  created_at: string;
 }
 
 let registryDb: IDBDatabase | null = null;
@@ -56,7 +80,27 @@ async function withStore<T>(
   run: (store: IDBObjectStore) => IDBRequest<T>
 ): Promise<T> {
   const database = await openRegistry();
-  return requestToPromise(run(database.transaction(name, mode).objectStore(name)));
+  const transaction = database.transaction(name, mode);
+  const completed =
+    mode === 'readwrite' ? transactionComplete(transaction) : null;
+  const result = await requestToPromise(run(transaction.objectStore(name)));
+  if (completed) await completed;
+  return result;
+}
+
+async function runRegistryWrite(
+  run: (transaction: IDBTransaction) => void
+): Promise<void> {
+  const database = await openRegistry();
+  const transaction = database.transaction(['businesses', 'meta'], 'readwrite');
+  const completed = transactionComplete(transaction);
+  try {
+    run(transaction);
+  } catch (error) {
+    transaction.abort();
+    throw error;
+  }
+  await completed;
 }
 
 export function suggestAcronym(name: string): string {
@@ -70,15 +114,6 @@ export function suggestAcronym(name: string): string {
           .join('')
       : cleaned.trim().slice(0, 3);
   return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5) || 'POS';
-}
-
-async function databaseExists(name: string): Promise<boolean> {
-  const factory = indexedDB as IDBFactory & {
-    databases?: () => Promise<Array<{ name?: string }>>;
-  };
-  if (typeof factory.databases !== 'function') return false;
-  const databases = await factory.databases();
-  return databases.some((entry) => entry.name === name);
 }
 
 export async function listBusinesses(): Promise<BusinessRecord[]> {
@@ -112,11 +147,8 @@ async function clearActiveBusiness(): Promise<void> {
 export async function getActiveBusiness(): Promise<BusinessRecord | null> {
   const businesses = await listBusinesses();
   if (businesses.length === 0) return null;
-  const activeId = await readActiveId();
-  return (
-    businesses.find((business) => business.id === activeId) ??
-    [...businesses].sort((a, b) => b.created_at.localeCompare(a.created_at))[0]
-  );
+  const activeId = chooseActiveBusinessId(businesses, await readActiveId());
+  return businesses.find((business) => business.id === activeId) ?? null;
 }
 
 async function putBusiness(business: BusinessRecord): Promise<void> {
@@ -131,36 +163,231 @@ export async function syncActiveBranding(
   await putBusiness({ ...active, ...patch });
 }
 
-export async function ensureActiveBusiness(): Promise<BusinessRecord | null> {
-  const existing = await listBusinesses();
-  if (existing.length > 0) {
-    const active = await getActiveBusiness();
-    if (active) {
-      const activeId = await readActiveId();
-      if (activeId !== active.id) await setActiveBusiness(active.id);
-      return active;
-    }
+async function listPendingDbNames(): Promise<string[]> {
+  const rows = await withStore(
+    'meta',
+    'readonly',
+    (store) => store.getAll() as IDBRequest<Array<PendingCreation | ActivePointer>>
+  );
+  return rows
+    .map((row) => dbNameFromPendingMarkerId(row.id))
+    .filter((name): name is string => Boolean(name));
+}
+
+async function listEnumeratedBusinessDatabaseNames(): Promise<string[]> {
+  const factory = indexedDB as IDBFactory & {
+    databases?: () => Promise<Array<{ name?: string }>>;
+  };
+  if (typeof factory.databases !== 'function') return [];
+
+  try {
+    const databases = await factory.databases();
+    return databases
+      .map((entry) => entry.name)
+      .filter((name): name is string => Boolean(name))
+      .filter(isRecoverableDatabaseName);
+  } catch (error) {
+    console.warn('No se pudieron enumerar las bases de negocio:', error);
+    return [];
   }
+}
 
-  const legacyExists = await databaseExists(LEGACY_DB_NAME);
-  if (!legacyExists) return null;
+function readLogoFromDatabase(
+  database: IDBDatabase
+): Promise<LogoConfig | undefined> {
+  return new Promise((resolve, reject) => {
+    if (!database.objectStoreNames.contains('logo_config')) {
+      resolve(undefined);
+      return;
+    }
+    const transaction = database.transaction('logo_config', 'readonly');
+    const request = transaction.objectStore('logo_config').getAll();
+    request.onsuccess = () => {
+      const rows = request.result as LogoConfig[];
+      resolve(rows[0]);
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
 
-  await db.init(LEGACY_DB_NAME);
-  const logos = await db.getAll<LogoConfig>('logo_config');
-  const acronym = logos[0]?.acronym?.trim();
+function businessFromLogo(
+  dbName: string,
+  logo: LogoConfig | undefined
+): BusinessRecord {
+  const acronym = logo?.acronym?.trim();
   const name =
-    acronym && acronym !== 'SSB' ? acronym : 'Súper Smash Burger';
-  const business: BusinessRecord = {
+    dbName === LEGACY_DB_NAME
+      ? acronym && acronym !== 'SSB'
+        ? acronym
+        : 'Súper Smash Burger'
+      : acronym || dbName;
+
+  return {
     id: crypto.randomUUID(),
     name,
-    acronym: acronym || 'SSB',
-    logo_image: logos[0]?.logo_image,
-    dbName: LEGACY_DB_NAME,
+    acronym: acronym || (dbName === LEGACY_DB_NAME ? 'SSB' : 'POS'),
+    logo_image: logo?.logo_image,
+    dbName,
     created_at: new Date().toISOString(),
   };
-  await putBusiness(business);
-  await setActiveBusiness(business.id);
-  return business;
+}
+
+async function inspectRecoverableDatabase(
+  dbName: string
+): Promise<BusinessRecord | null> {
+  const database = await openExistingDatabase(dbName);
+  if (!database) return null;
+
+  try {
+    if (!hasBusinessSchema(database.objectStoreNames)) return null;
+    const logo = await readLogoFromDatabase(database);
+    return businessFromLogo(dbName, logo);
+  } finally {
+    database.close();
+  }
+}
+
+async function recoverOrphanBusinesses(): Promise<void> {
+  const registered = await listBusinesses();
+  const pending = await listPendingDbNames();
+  const enumerated = await listEnumeratedBusinessDatabaseNames();
+  const names = [LEGACY_DB_NAME, ...enumerated];
+  const candidates = selectRecoverableCandidates(
+    names.map((dbName) => ({ dbName })),
+    registered.map((business) => business.dbName),
+    pending
+  );
+
+  const recovered: BusinessRecord[] = [];
+  for (const candidate of candidates) {
+    const business = await inspectRecoverableDatabase(candidate.dbName);
+    if (business) recovered.push(business);
+  }
+  if (recovered.length === 0) return;
+
+  await runRegistryWrite((transaction) => {
+    const businessStore = transaction.objectStore('businesses');
+    const metaStore = transaction.objectStore('meta');
+    const existingRequest = businessStore.getAll();
+    const pendingRequest = metaStore.getAll();
+    let existing: BusinessRecord[] | null = null;
+    let pendingRows: Array<{ id: string; business_id?: string }> | null = null;
+
+    const commitRecovery = () => {
+      if (!existing || !pendingRows) return;
+      const pendingNames = pendingRows
+        .map((row) => dbNameFromPendingMarkerId(row.id))
+        .filter((name): name is string => Boolean(name));
+      const fresh = selectRecoverableCandidates(
+        recovered,
+        existing.map((business) => business.dbName),
+        pendingNames
+      );
+      for (const business of fresh) businessStore.put(business);
+
+      if (existing.length === 0) {
+        const activeDbName = chooseRecoveredActiveDbName(
+          fresh.map((business) => business.dbName),
+          true
+        );
+        const active = fresh.find((business) => business.dbName === activeDbName);
+        if (active) {
+          metaStore.put({
+            id: ACTIVE_ID,
+            business_id: active.id,
+          } satisfies ActivePointer);
+        }
+        return;
+      }
+
+      const activeId =
+        pendingRows.find((row) => row.id === ACTIVE_ID)?.business_id ?? null;
+      const pointerIsValid = Boolean(
+        activeId && existing.some((business) => business.id === activeId)
+      );
+      if (pointerIsValid) return;
+
+      const fallbackId = chooseActiveBusinessId(existing, null);
+      if (!fallbackId) return;
+      metaStore.put({
+        id: ACTIVE_ID,
+        business_id: fallbackId,
+      } satisfies ActivePointer);
+    };
+
+    existingRequest.onsuccess = () => {
+      existing = existingRequest.result as BusinessRecord[];
+      try {
+        commitRecovery();
+      } catch (error) {
+        transaction.abort();
+        console.error(error);
+      }
+    };
+    pendingRequest.onsuccess = () => {
+      pendingRows = pendingRequest.result as Array<{
+        id: string;
+        business_id?: string;
+      }>;
+      try {
+        commitRecovery();
+      } catch (error) {
+        transaction.abort();
+        console.error(error);
+      }
+    };
+  });
+}
+
+export async function ensureActiveBusiness(): Promise<BusinessRecord | null> {
+  await recoverOrphanBusinesses();
+
+  const existing = await listBusinesses();
+  if (existing.length === 0) return null;
+
+  const active = await getActiveBusiness();
+  if (!active) return null;
+
+  const activeId = await readActiveId();
+  if (activeId !== active.id) await setActiveBusiness(active.id);
+  return active;
+}
+
+async function writePendingCreation(business: BusinessRecord): Promise<void> {
+  await withStore('meta', 'readwrite', (store) =>
+    store.put({
+      id: pendingMarkerId(business.dbName),
+      dbName: business.dbName,
+      business_id: business.id,
+      created_at: business.created_at,
+    } satisfies PendingCreation)
+  );
+}
+
+async function writeLogo(
+  database: IDBDatabase,
+  business: BusinessRecord
+): Promise<void> {
+  const transaction = database.transaction('logo_config', 'readwrite');
+  const completed = transactionComplete(transaction);
+  transaction.objectStore('logo_config').add({
+    id: crypto.randomUUID(),
+    acronym: business.acronym,
+    logo_image: business.logo_image,
+    updated_at: new Date().toISOString(),
+  } satisfies LogoConfig);
+  await completed;
+}
+
+async function commitCreatedBusiness(business: BusinessRecord): Promise<void> {
+  await runRegistryWrite((transaction) => {
+    transaction.objectStore('businesses').put(business);
+    transaction.objectStore('meta').put({
+      id: ACTIVE_ID,
+      business_id: business.id,
+    } satisfies ActivePointer);
+    transaction.objectStore('meta').delete(pendingMarkerId(business.dbName));
+  });
 }
 
 export async function createBusiness(input: {
@@ -168,26 +395,34 @@ export async function createBusiness(input: {
   acronym?: string;
   logo_image?: string;
 }): Promise<BusinessRecord> {
+  const name = input.name.trim();
+  if (!name) throw new Error('El nombre del negocio es obligatorio');
+
   const id = crypto.randomUUID();
-  const acronym = (input.acronym || suggestAcronym(input.name)).trim() || 'POS';
+  const acronym = (input.acronym || suggestAcronym(name)).trim() || 'POS';
   const business: BusinessRecord = {
     id,
-    name: input.name.trim(),
+    name,
     acronym,
     logo_image: input.logo_image,
     dbName: `POS_DB_${id}`,
     created_at: new Date().toISOString(),
   };
-  await putBusiness(business);
-  await setActiveBusiness(business.id);
-  db.close();
-  await db.init(business.dbName);
-  await db.add('logo_config', {
-    id: crypto.randomUUID(),
-    acronym: business.acronym,
-    logo_image: business.logo_image,
-    updated_at: new Date().toISOString(),
-  } satisfies LogoConfig);
+
+  await writePendingCreation(business);
+
+  const database = await createBusinessDatabase(
+    business.dbName,
+    DB_VERSION,
+    ensureBusinessStores
+  );
+  try {
+    await writeLogo(database, business);
+  } finally {
+    database.close();
+  }
+
+  await commitCreatedBusiness(business);
   return business;
 }
 

@@ -13,6 +13,8 @@ export function BusinessSwitcher({ collapsed }: { collapsed: boolean }) {
   const { business, businesses } = useBusiness();
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const originRef = useRef<{ x: number; y: number } | null>(null);
   const suppressClickRef = useRef(false);
@@ -27,8 +29,15 @@ export function BusinessSwitcher({ collapsed }: { collapsed: boolean }) {
   };
 
   const close = () => {
+    if (savingRef.current) return;
     setOpen(false);
     setCreating(false);
+    setSaving(false);
+  };
+
+  const updateSaving = (next: boolean) => {
+    savingRef.current = next;
+    setSaving(next);
   };
 
   useEffect(() => {
@@ -162,7 +171,7 @@ export function BusinessSwitcher({ collapsed }: { collapsed: boolean }) {
                     <button
                       key={item.id}
                       type='button'
-                      disabled={selected}
+                      disabled={selected || saving}
                       onClick={() => activateBusiness(item.id)}
                       className='w-full flex items-center gap-2 px-2 py-2 rounded-lg text-left disabled:opacity-100'
                       style={{
@@ -187,7 +196,13 @@ export function BusinessSwitcher({ collapsed }: { collapsed: boolean }) {
                   className='pt-2 border-t'
                   style={{ borderColor: 'var(--color-background-accent)' }}
                 >
-                  <CreateBusinessForm />
+                  <CreateBusinessForm
+                    onBack={() => {
+                      if (savingRef.current) return;
+                      setCreating(false);
+                    }}
+                    onSavingChange={updateSaving}
+                  />
                 </div>
               ) : (
                 <button

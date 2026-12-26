@@ -28,38 +28,54 @@ const BusinessContext = createContext<BusinessContextType | undefined>(undefined
 
 export function BusinessProvider({ children }: { children: ReactNode }) {
   const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [business, setBusiness] = useState<BusinessRecord | null>(null);
   const [businesses, setBusinesses] = useState<BusinessRecord[]>([]);
   const activeIdRef = useRef<string | null>(null);
+  const bootIdRef = useRef(0);
+
+  const boot = useCallback(async () => {
+    const bootId = ++bootIdRef.current;
+    setBooting(true);
+    setBootError(null);
+    try {
+      const active = await ensureActiveBusiness();
+      if (bootId !== bootIdRef.current) return;
+      if (!active) {
+        setBusiness(null);
+        setBusinesses([]);
+        activeIdRef.current = null;
+        return;
+      }
+      await db.init(active.dbName);
+      if (bootId !== bootIdRef.current) return;
+      activeIdRef.current = active.id;
+      setBusiness(active);
+      const rows = await listBusinesses();
+      if (bootId !== bootIdRef.current) return;
+      setBusinesses(rows);
+    } catch (error) {
+      if (bootId !== bootIdRef.current) return;
+      console.error('Error al abrir el negocio activo:', error);
+      setBusiness(null);
+      setBootError(
+        error instanceof Error && error.message.startsWith('No se encontró la base')
+          ? 'No se encontró la base del negocio. No se creó una base vacía de reemplazo.'
+          : error instanceof Error && error.message.includes('está bloqueada')
+            ? 'La base del negocio está bloqueada por otra conexión.'
+            : 'No se pudo abrir el negocio.'
+      );
+    } finally {
+      if (bootId === bootIdRef.current) setBooting(false);
+    }
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
-
-    const boot = async () => {
-      try {
-        const active = await ensureActiveBusiness();
-        if (cancelled) return;
-        if (!active) {
-          setBusiness(null);
-          return;
-        }
-        await db.init(active.dbName);
-        if (cancelled) return;
-        activeIdRef.current = active.id;
-        setBusiness(active);
-        setBusinesses(await listBusinesses());
-      } catch (error) {
-        console.error('Error al abrir el negocio activo:', error);
-      } finally {
-        if (!cancelled) setBooting(false);
-      }
-    };
-
-    boot();
+    void boot();
     return () => {
-      cancelled = true;
+      bootIdRef.current += 1;
     };
-  }, []);
+  }, [boot]);
 
   const applyLocal = useCallback(
     (patch: Partial<Pick<BusinessRecord, 'name' | 'acronym' | 'logo_image'>>) => {
@@ -76,6 +92,42 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
   );
 
   if (booting) return <LoadingScreen />;
+
+  if (bootError) {
+    return (
+      <div
+        className='min-h-screen flex items-center justify-center p-6'
+        style={{
+          backgroundColor: 'var(--color-background)',
+          color: 'var(--color-text)',
+        }}
+      >
+        <div
+          className='w-full max-w-md rounded-lg shadow-lg p-6'
+          style={{ backgroundColor: 'var(--color-background-secondary)' }}
+        >
+          <h1
+            className='text-2xl font-bold mb-2'
+            style={{ color: 'var(--color-primary)' }}
+          >
+            No se pudo abrir el negocio
+          </h1>
+          <p className='text-sm opacity-70 mb-4'>{bootError}</p>
+          <button
+            type='button'
+            onClick={() => void boot()}
+            className='w-full px-4 py-3 rounded-lg font-semibold'
+            style={{
+              backgroundColor: 'var(--color-primary)',
+              color: 'var(--color-on-primary, #fff)',
+            }}
+          >
+            Reintentar
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!business) {
     return (
