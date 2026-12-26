@@ -247,7 +247,10 @@ async function inspectRecoverableDatabase(
   }
 }
 
-async function recoverOrphanBusinesses(): Promise<void> {
+async function recoverOrphanBusinesses(): Promise<{
+  inspectionFailed: boolean;
+  inspectionError: unknown;
+}> {
   const registered = await listBusinesses();
   const pending = await listPendingDbNames();
   const enumerated = await listEnumeratedBusinessDatabaseNames();
@@ -259,11 +262,25 @@ async function recoverOrphanBusinesses(): Promise<void> {
   );
 
   const recovered: BusinessRecord[] = [];
+  let inspectionFailed = false;
+  let inspectionError: unknown = null;
   for (const candidate of candidates) {
-    const business = await inspectRecoverableDatabase(candidate.dbName);
-    if (business) recovered.push(business);
+    try {
+      const business = await inspectRecoverableDatabase(candidate.dbName);
+      if (business) recovered.push(business);
+    } catch (error) {
+      inspectionFailed = true;
+      if (inspectionError == null) inspectionError = error;
+      console.warn(
+        'No se pudo inspeccionar la base huérfana:',
+        candidate.dbName,
+        error
+      );
+    }
   }
-  if (recovered.length === 0) return;
+  if (recovered.length === 0) {
+    return { inspectionFailed, inspectionError };
+  }
 
   await runRegistryWrite((transaction) => {
     const businessStore = transaction.objectStore('businesses');
@@ -337,13 +354,22 @@ async function recoverOrphanBusinesses(): Promise<void> {
       }
     };
   });
+
+  return { inspectionFailed, inspectionError };
 }
 
 export async function ensureActiveBusiness(): Promise<BusinessRecord | null> {
-  await recoverOrphanBusinesses();
+  const recovery = await recoverOrphanBusinesses();
 
   const existing = await listBusinesses();
-  if (existing.length === 0) return null;
+  if (existing.length === 0) {
+    if (recovery.inspectionFailed) {
+      throw recovery.inspectionError instanceof Error
+        ? recovery.inspectionError
+        : new Error('No se pudo inspeccionar una base de negocio.');
+    }
+    return null;
+  }
 
   const active = await getActiveBusiness();
   if (!active) return null;

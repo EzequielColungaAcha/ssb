@@ -10,9 +10,12 @@ import {
 import { db } from '../lib/indexeddb';
 import {
   BusinessRecord,
+  activateBusiness,
   ensureActiveBusiness,
+  getActiveBusiness,
   listBusinesses,
 } from '../lib/businessRegistry';
+import { businessesOfferedOnBootError } from '../lib/existingDatabase';
 import { LoadingScreen } from '../components/LoadingScreen';
 import { CreateBusinessForm } from '../components/CreateBusinessForm';
 
@@ -31,13 +34,20 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
   const [bootError, setBootError] = useState<string | null>(null);
   const [business, setBusiness] = useState<BusinessRecord | null>(null);
   const [businesses, setBusinesses] = useState<BusinessRecord[]>([]);
+  const [escapeBusinesses, setEscapeBusinesses] = useState<BusinessRecord[]>(
+    []
+  );
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const bootIdRef = useRef(0);
 
   const boot = useCallback(async () => {
     const bootId = ++bootIdRef.current;
+    let failedActiveId: string | null = null;
     setBooting(true);
     setBootError(null);
+    setEscapeBusinesses([]);
+    setSwitchingId(null);
     try {
       const active = await ensureActiveBusiness();
       if (bootId !== bootIdRef.current) return;
@@ -47,6 +57,7 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
         activeIdRef.current = null;
         return;
       }
+      failedActiveId = active.id;
       await db.init(active.dbName);
       if (bootId !== bootIdRef.current) return;
       activeIdRef.current = active.id;
@@ -65,8 +76,36 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
             ? 'La base del negocio está bloqueada por otra conexión.'
             : 'No se pudo abrir el negocio.'
       );
+      try {
+        const rows = await listBusinesses();
+        if (bootId !== bootIdRef.current) return;
+        let activeId = failedActiveId;
+        if (!activeId) {
+          const active = await getActiveBusiness();
+          if (bootId !== bootIdRef.current) return;
+          activeId = active?.id ?? null;
+        }
+        setEscapeBusinesses(businessesOfferedOnBootError(rows, activeId));
+      } catch (listError) {
+        if (bootId !== bootIdRef.current) return;
+        console.error(
+          'No se pudieron leer los negocios registrados:',
+          listError
+        );
+        setEscapeBusinesses([]);
+      }
     } finally {
       if (bootId === bootIdRef.current) setBooting(false);
+    }
+  }, []);
+
+  const openEscapeBusiness = useCallback(async (id: string) => {
+    setSwitchingId(id);
+    try {
+      await activateBusiness(id);
+    } catch (error) {
+      console.error('No se pudo abrir el otro negocio:', error);
+      setSwitchingId(null);
     }
   }, []);
 
@@ -116,7 +155,8 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
           <button
             type='button'
             onClick={() => void boot()}
-            className='w-full px-4 py-3 rounded-lg font-semibold'
+            disabled={switchingId !== null}
+            className='w-full px-4 py-3 rounded-lg font-semibold disabled:opacity-50'
             style={{
               backgroundColor: 'var(--color-primary)',
               color: 'var(--color-on-primary, #fff)',
@@ -124,6 +164,33 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
           >
             Reintentar
           </button>
+          {escapeBusinesses.length > 0 && (
+            <div className='mt-4 space-y-2'>
+              <p className='text-sm opacity-70'>
+                También podés abrir otro negocio:
+              </p>
+              {escapeBusinesses.map((item) => (
+                <button
+                  key={item.id}
+                  type='button'
+                  disabled={switchingId !== null}
+                  onClick={() => void openEscapeBusiness(item.id)}
+                  className='w-full flex items-center gap-2 px-3 py-2 rounded-lg text-left disabled:opacity-50'
+                  style={{
+                    backgroundColor: 'var(--color-background-accent)',
+                    color: 'var(--color-text)',
+                  }}
+                >
+                  <span className='text-xs font-bold w-10 shrink-0'>
+                    {item.acronym}
+                  </span>
+                  <span className='text-sm font-medium truncate'>
+                    {switchingId === item.id ? 'Abriendo...' : item.name}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );

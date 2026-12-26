@@ -79,6 +79,14 @@ export function chooseActiveBusinessId(
   );
 }
 
+export function businessesOfferedOnBootError<T extends { id: string }>(
+  businesses: T[],
+  failedActiveId: string | null
+): T[] {
+  if (!failedActiveId) return [...businesses];
+  return businesses.filter((business) => business.id !== failedActiveId);
+}
+
 const unresolvedBlockedOpens = new Map<string, number>();
 
 export function blockedDatabaseOpenMessage(name: string): string {

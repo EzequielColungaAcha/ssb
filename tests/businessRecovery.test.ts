@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  businessesOfferedOnBootError,
   chooseActiveBusinessId,
   chooseRecoveredActiveDbName,
   dbNameFromPendingMarkerId,
@@ -89,6 +90,23 @@ describe('business recovery selection', () => {
     assert.equal(chooseActiveBusinessId(previous, null), 'newer');
     assert.equal(chooseActiveBusinessId(previous, 'missing'), 'newer');
     assert.equal(chooseActiveBusinessId([], null), null);
+  });
+
+  it('offers the other registered businesses after a boot error', () => {
+    const businesses = [
+      { id: 'original', name: 'Tienda Original' },
+      { id: 'broken', name: 'Tienda Rota' },
+    ];
+
+    assert.deepEqual(
+      businessesOfferedOnBootError(businesses, 'broken').map((item) => item.id),
+      ['original']
+    );
+    assert.deepEqual(
+      businessesOfferedOnBootError(businesses, null).map((item) => item.id),
+      ['original', 'broken']
+    );
+    assert.deepEqual(businessesOfferedOnBootError([], 'broken'), []);
   });
 
   it('rejects a retry while a blocked open for that database is still pending', () => {
