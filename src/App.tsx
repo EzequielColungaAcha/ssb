@@ -27,6 +27,7 @@ import { MateriaPrimaView } from './components/MateriaPrimaView';
 import { LoadingScreen } from './components/LoadingScreen';
 import { translations as t } from './lib/translations';
 import { db } from './lib/indexeddb';
+import { useEventMode } from './hooks/useEventMode';
 
 type View =
   | 'pos'
@@ -42,6 +43,7 @@ function AppContent() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [currentTime, setCurrentTime] = useState('');
   const [needsRefresh, setNeedsRefresh] = useState(false);
+  const { eventMode } = useEventMode();
   const { loading: logoLoading } = useLogo();
   const { theme, toggleTheme, isLoading: themeLoading } = useTheme();
 
@@ -193,9 +195,34 @@ function AppContent() {
                       }
                     : { color: 'var(--color-text)', minHeight: '56px' }
                 }
-                title={sidebarCollapsed ? item.label : undefined}
+                title={
+                  sidebarCollapsed
+                    ? item.id === 'materiaprima' && eventMode
+                      ? 'Materia Prima · Modo Evento activo'
+                      : item.label
+                    : undefined
+                }
+                aria-label={
+                  item.id === 'materiaprima' && eventMode
+                    ? 'Materia Prima, Modo Evento activo'
+                    : item.label
+                }
               >
-                <Icon size={24} />
+                <span className='relative inline-flex'>
+                  <Icon size={24} />
+                  {item.id === 'materiaprima' && eventMode && (
+                    <span
+                      className='absolute -top-0.5 -right-1 h-2.5 w-2.5 rounded-full'
+                      style={{
+                        backgroundColor: 'var(--color-accent)',
+                        boxShadow: isActive
+                          ? '0 0 0 2px var(--color-primary)'
+                          : '0 0 0 2px var(--color-background-secondary)',
+                      }}
+                      aria-hidden
+                    />
+                  )}
+                </span>
                 {!sidebarCollapsed && (
                   <span className='font-semibold text-base'>{item.label}</span>
                 )}

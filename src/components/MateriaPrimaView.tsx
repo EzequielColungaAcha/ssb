@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Plus, Edit2, Trash2, Save, X, Beef } from 'lucide-react';
 import { toast } from 'sonner';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
+import { useEventMode } from '../hooks/useEventMode';
 import { MateriaPrima } from '../lib/indexeddb';
 import { formatPrice, formatNumber } from '../lib/utils';
 import { ViewLoader } from './LoadingScreen';
@@ -23,6 +24,21 @@ export function MateriaPrimaView() {
     stock: '',
     cost_per_unit: '',
   });
+  const { eventMode, toggleEventMode: persistEventModeToggle } = useEventMode();
+
+  const toggleEventMode = async () => {
+    try {
+      const newValue = await persistEventModeToggle();
+      toast.success(
+        newValue
+          ? 'Modo Evento activado: las ventas no descuentan materia prima'
+          : 'Modo Evento desactivado'
+      );
+    } catch (error) {
+      console.error('Error toggling event mode:', error);
+      toast.error('Error al cambiar el Modo Evento');
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -139,20 +155,48 @@ export function MateriaPrimaView() {
             Gestioná los ingredientes y materiales necesarios para tus productos
           </p>
         </div>
-        {!showForm && (
+        <div className='flex items-center gap-2'>
           <button
-            onClick={() => setShowForm(true)}
-            className='flex items-center gap-2 px-4 py-2 rounded-lg text-white font-semibold'
+            onClick={toggleEventMode}
+            className='px-4 py-2 rounded-lg font-semibold'
             style={{
-              backgroundColor: 'var(--color-primary)',
-              color: 'var(--color-on-primary)',
+              backgroundColor: eventMode
+                ? 'var(--color-accent)'
+                : 'var(--color-background-secondary)',
+              color: eventMode
+                ? 'var(--color-on-accent)'
+                : 'var(--color-text)',
             }}
           >
-            <Plus size={20} />
-            Añadir Materia Prima
+            {eventMode ? 'Modo Evento activo' : 'Modo Evento'}
           </button>
-        )}
+          {!showForm && (
+            <button
+              onClick={() => setShowForm(true)}
+              className='flex items-center gap-2 px-4 py-2 rounded-lg text-white font-semibold'
+              style={{
+                backgroundColor: 'var(--color-primary)',
+                color: 'var(--color-on-primary)',
+              }}
+            >
+              <Plus size={20} />
+              Añadir Materia Prima
+            </button>
+          )}
+        </div>
       </div>
+
+      {eventMode && (
+        <p
+          className='mb-4 px-3 py-2 rounded-lg text-sm font-medium'
+          style={{
+            backgroundColor: 'var(--color-background-accent)',
+            color: 'var(--color-text)',
+          }}
+        >
+          Modo Evento activo: las ventas no descuentan materia prima.
+        </p>
+      )}
 
       {showForm && (
         <div className='fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm'>

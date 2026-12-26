@@ -67,7 +67,9 @@ import { useCombo, ComboSelection } from '../hooks/useCombo';
 import { useTheme } from '../contexts/ThemeContext';
 import { formatPrice, formatNumber } from '../lib/utils';
 import {
+  calculatedFixedComboPriceIsSellable,
   defaultComboSelectionsFromSlots,
+  pricePartsFromComboSelections,
   resolveComboPrice,
 } from '../lib/pricing';
 import { ViewLoader } from './LoadingScreen';
@@ -423,7 +425,6 @@ export function POSView() {
   } = useMateriaPrima();
   const {
     combos,
-    calculateComboPrice,
     getDefaultSelections,
     getSlotProducts,
     updateCombosOrder,
@@ -660,6 +661,12 @@ export function POSView() {
       console.error('Error loading settings:', error);
     }
   }, []);
+
+  const readEventModeForSale = async (): Promise<boolean> => {
+    await db.init();
+    const settings = await db.get<AppSettings>('app_settings', 'default');
+    return settings?.event_mode === true;
+  };
 
   const loadStocks = useCallback(async () => {
     const materiaPrimaProducts = products.filter((p) => p.uses_materia_prima);
@@ -958,6 +965,15 @@ export function POSView() {
 
   // ===== COMBO FUNCTIONS =====
 
+  const priceFromComboSelections = (
+    combo: Combo,
+    selections: ComboSelection[]
+  ) =>
+    resolveComboPrice(
+      combo,
+      pricePartsFromComboSelections(selections, products)
+    );
+
   // Open combo customization modal
   const openComboModal = async (combo: Combo) => {
     setCustomizingCombo(combo);
@@ -972,19 +988,13 @@ export function POSView() {
     // Get default selections
     const defaults = await getDefaultSelections(combo);
     setComboSelections(defaults);
-
-    // Calculate initial price
-    const price = await calculateComboPrice(
-      combo,
-      defaults.map((s) => ({ productId: s.productId, quantity: 1 }))
-    );
-    setComboPrice(price);
+    setComboPrice(priceFromComboSelections(combo, defaults));
 
     setShowComboModal(true);
   };
 
   // Update combo selection for a slot
-  const updateComboSelection = async (
+  const updateComboSelection = (
     slotId: string,
     slotIndex: number,
     productId: string
@@ -1015,13 +1025,8 @@ export function POSView() {
 
     setComboSelections(newSelections);
 
-    // Recalculate price
     if (customizingCombo) {
-      const price = await calculateComboPrice(
-        customizingCombo,
-        newSelections.map((s) => ({ productId: s.productId, quantity: 1 }))
-      );
-      setComboPrice(price);
+      setComboPrice(priceFromComboSelections(customizingCombo, newSelections));
     }
   };
 
@@ -1040,6 +1045,19 @@ export function POSView() {
 
   const confirmComboSelection = async () => {
     if (!customizingCombo) return;
+
+    const currentPriceParts = pricePartsFromComboSelections(
+      comboSelections,
+      products
+    );
+    if (
+      !calculatedFixedComboPriceIsSellable(customizingCombo, currentPriceParts)
+    ) {
+      toast.error(
+        'El precio del combo con esta selección debe ser un número mayor a 0'
+      );
+      return;
+    }
 
     // Calculate stock requirements per product (including this new combo)
     const stockRequirements = new Map<string, number>();
@@ -1090,6 +1108,11 @@ export function POSView() {
         getComboSelectionsSignature(item.comboSelections) === newSignature
     );
 
+    const confirmedPrice = priceFromComboSelections(
+      customizingCombo,
+      comboSelections
+    );
+
     if (existingCombo) {
       // Increment quantity of existing combo
       setCart((prev) =>
@@ -1104,7 +1127,7 @@ export function POSView() {
       const comboCartItem: CartItem = {
         id: customizingCombo.id,
         name: customizingCombo.name,
-        price: comboPrice,
+        price: confirmedPrice,
         category: 'combos',
         stock: 999,
         active: true,
@@ -2013,6 +2036,15 @@ export function POSView() {
 
     setProcessing(true);
     try {
+      let skipMateriaPrimaDeduction = false;
+      try {
+        skipMateriaPrimaDeduction = await readEventModeForSale();
+      } catch (error) {
+        console.error('Error reading event mode:', error);
+        toast.error('No se pudo leer el Modo Evento. Reintentá la venta.');
+        return;
+      }
+
       // Build items array, expanding combos into individual products
       const items: {
         product_id: string;
@@ -2238,16 +2270,18 @@ export function POSView() {
       }
 
       // Apply all materia prima deductions
-      for (const [mpId, quantity] of materiaPrimaDeductions) {
-        const mp = await db.get<MateriaPrima>('materia_prima', mpId);
-        if (mp) {
-          const newStock = mp.stock - quantity;
-          if (newStock >= 0) {
-            await db.put('materia_prima', {
-              ...mp,
-              stock: newStock,
-              updated_at: new Date().toISOString(),
-            });
+      if (!skipMateriaPrimaDeduction) {
+        for (const [mpId, quantity] of materiaPrimaDeductions) {
+          const mp = await db.get<MateriaPrima>('materia_prima', mpId);
+          if (mp) {
+            const newStock = mp.stock - quantity;
+            if (newStock >= 0) {
+              await db.put('materia_prima', {
+                ...mp,
+                stock: newStock,
+                updated_at: new Date().toISOString(),
+              });
+            }
           }
         }
       }
@@ -2323,6 +2357,15 @@ export function POSView() {
 
     setProcessing(true);
     try {
+      let skipMateriaPrimaDeduction = false;
+      try {
+        skipMateriaPrimaDeduction = await readEventModeForSale();
+      } catch (error) {
+        console.error('Error reading event mode:', error);
+        toast.error('No se pudo leer el Modo Evento. Reintentá el envío.');
+        return;
+      }
+
       // Build items array, expanding combos into individual products
       const items: {
         product_id: string;
@@ -2535,16 +2578,18 @@ export function POSView() {
       }
 
       // Apply all materia prima deductions
-      for (const [mpId, quantity] of materiaPrimaDeductions) {
-        const mp = await db.get<MateriaPrima>('materia_prima', mpId);
-        if (mp) {
-          const newStock = mp.stock - quantity;
-          if (newStock >= 0) {
-            await db.put('materia_prima', {
-              ...mp,
-              stock: newStock,
-              updated_at: new Date().toISOString(),
-            });
+      if (!skipMateriaPrimaDeduction) {
+        for (const [mpId, quantity] of materiaPrimaDeductions) {
+          const mp = await db.get<MateriaPrima>('materia_prima', mpId);
+          if (mp) {
+            const newStock = mp.stock - quantity;
+            if (newStock >= 0) {
+              await db.put('materia_prima', {
+                ...mp,
+                stock: newStock,
+                updated_at: new Date().toISOString(),
+              });
+            }
           }
         }
       }

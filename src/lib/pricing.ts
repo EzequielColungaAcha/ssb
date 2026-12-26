@@ -53,6 +53,27 @@ export interface ProductPriceParts {
   quantity: number;
 }
 
+export function isCalculatedFixedDiscount(
+  combo: Pick<ComboPricingInput, 'price_type' | 'discount_type'>
+): boolean {
+  return combo.price_type === 'calculated' && combo.discount_type === 'fixed';
+}
+
+export function isPositiveFiniteRoundedPrice(price: number): boolean {
+  if (!Number.isFinite(price)) return false;
+  const rounded = Math.round(price);
+  return Number.isFinite(rounded) && rounded > 0;
+}
+
+/** Solo combos calculated con descuento fijo exigen precio final redondeado, finito y positivo. */
+export function calculatedFixedComboPriceIsSellable(
+  combo: ComboPricingInput,
+  selections: ProductPriceParts[]
+): boolean {
+  if (!isCalculatedFixedDiscount(combo)) return true;
+  return isPositiveFiniteRoundedPrice(resolveComboPrice(combo, selections));
+}
+
 export function resolveComboPrice(
   combo: ComboPricingInput,
   selections: ProductPriceParts[]
@@ -80,6 +101,18 @@ export function resolveComboPrice(
   return Math.round(
     applyDiscount(totalPrice, combo.discount_type, combo.discount_value)
   );
+}
+
+export function pricePartsFromComboSelections(
+  selections: Array<{ productId: string; productPrice: number }>,
+  products: Array<{ id: string; production_cost: number }>
+): ProductPriceParts[] {
+  const byId = new Map(products.map((product) => [product.id, product]));
+  return selections.map((selection) => ({
+    price: selection.productPrice,
+    production_cost: byId.get(selection.productId)?.production_cost || 0,
+    quantity: 1,
+  }));
 }
 
 export function defaultComboSelectionsFromSlots(

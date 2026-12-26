@@ -8,11 +8,17 @@ import { Combo, ComboSlot, AppSettings, db } from '../lib/indexeddb';
 import { formatPrice } from '../lib/utils';
 import {
   applyDiscount,
+  calculatedFixedComboPriceIsSellable,
   defaultComboSelectionsFromSlots,
+  isPositiveFiniteRoundedPrice,
   isValidMarkup,
   priceFromMarkup,
   resolveComboPrice,
 } from '../lib/pricing';
+import {
+  applyPriceTypeChange,
+  keepLegacyPercentageDiscount,
+} from '../lib/comboForm';
 import { ViewLoader } from './LoadingScreen';
 
 interface SlotFormData {
@@ -33,7 +39,7 @@ export function CombosView() {
   const [formData, setFormData] = useState({
     name: '',
     description: '',
-    price_type: 'fixed' as 'fixed' | 'markup',
+    price_type: 'fixed' as 'fixed' | 'markup' | 'calculated',
     fixed_price: '',
     markup_percent: '',
     discount_type: 'percentage' as 'percentage' | 'fixed',
@@ -41,6 +47,9 @@ export function CombosView() {
     active: true,
   });
   const [slots, setSlots] = useState<SlotFormData[]>([]);
+  const [legacyPercentageCombo, setLegacyPercentageCombo] = useState(false);
+  const [legacyPercentageValue, setLegacyPercentageValue] = useState('');
+  const [convertToFixedAmount, setConvertToFixedAmount] = useState(false);
 
   const activeProducts = products.filter((p) => p.active);
 
@@ -110,6 +119,43 @@ export function CombosView() {
       return;
     }
 
+    const keepLegacyPercentage = keepLegacyPercentageDiscount(
+      formData.price_type,
+      legacyPercentageCombo,
+      convertToFixedAmount
+    );
+
+    let calculatedAmount = 0;
+    if (formData.price_type === 'calculated' && !keepLegacyPercentage) {
+      const rawAmount = formData.discount_value.trim();
+      calculatedAmount = Number(rawAmount);
+      if (
+        rawAmount === '' ||
+        !Number.isFinite(calculatedAmount) ||
+        calculatedAmount < 0
+      ) {
+        toast.error('Ingresá un monto a restar mayor o igual a 0');
+        return;
+      }
+
+      const defaultSelections = defaultComboSelectionsFromSlots(slots, products);
+      if (
+        !calculatedFixedComboPriceIsSellable(
+          {
+            price_type: 'calculated',
+            discount_type: 'fixed',
+            discount_value: calculatedAmount,
+          },
+          defaultSelections
+        )
+      ) {
+        toast.error(
+          'El precio final del combo debe ser un número mayor a 0 con los productos por defecto'
+        );
+        return;
+      }
+    }
+
     try {
       const comboSlots: ComboSlot[] = slots.map((s) => ({
         id: s.id,
@@ -120,23 +166,40 @@ export function CombosView() {
         quantity: s.quantity,
       }));
 
-      const isMarkup = formData.price_type === 'markup';
+      const priceFields =
+        formData.price_type === 'markup'
+          ? {
+              price_type: 'markup' as const,
+              fixed_price: undefined,
+              markup_percent: parseFloat(formData.markup_percent),
+              discount_type: formData.discount_type,
+              discount_value: parseFloat(formData.discount_value) || 0,
+            }
+          : formData.price_type === 'calculated'
+            ? {
+                price_type: 'calculated' as const,
+                fixed_price: undefined,
+                markup_percent: undefined,
+                discount_type: keepLegacyPercentage
+                  ? ('percentage' as const)
+                  : ('fixed' as const),
+                discount_value: keepLegacyPercentage
+                  ? parseFloat(legacyPercentageValue) || 0
+                  : calculatedAmount,
+              }
+            : {
+                price_type: 'fixed' as const,
+                fixed_price: parseFloat(formData.fixed_price),
+                markup_percent: undefined,
+                discount_type: undefined,
+                discount_value: undefined,
+              };
 
       if (editingId) {
         await updateCombo(editingId, {
           name: formData.name,
           description: formData.description,
-          price_type: formData.price_type,
-          fixed_price: isMarkup
-            ? undefined
-            : parseFloat(formData.fixed_price),
-          markup_percent: isMarkup
-            ? parseFloat(formData.markup_percent)
-            : undefined,
-          discount_type: isMarkup ? formData.discount_type : undefined,
-          discount_value: isMarkup
-            ? parseFloat(formData.discount_value) || 0
-            : undefined,
+          ...priceFields,
           slots: comboSlots,
           active: formData.active,
         });
@@ -145,17 +208,7 @@ export function CombosView() {
         await addCombo({
           name: formData.name,
           description: formData.description,
-          price_type: formData.price_type,
-          fixed_price: isMarkup
-            ? undefined
-            : parseFloat(formData.fixed_price),
-          markup_percent: isMarkup
-            ? parseFloat(formData.markup_percent)
-            : undefined,
-          discount_type: isMarkup ? formData.discount_type : undefined,
-          discount_value: isMarkup
-            ? parseFloat(formData.discount_value) || 0
-            : undefined,
+          ...priceFields,
           slots: comboSlots,
           active: formData.active,
         });
@@ -173,13 +226,24 @@ export function CombosView() {
     setFormData({
       name: combo.name,
       description: combo.description || '',
-      price_type: combo.price_type === 'fixed' ? 'fixed' : 'markup',
+      price_type:
+        combo.price_type === 'markup' || combo.price_type === 'calculated'
+          ? combo.price_type
+          : 'fixed',
       fixed_price: combo.fixed_price?.toString() || '',
       markup_percent: combo.markup_percent?.toString() || '',
-      discount_type: combo.discount_type || 'percentage',
+      discount_type:
+        combo.price_type === 'calculated'
+          ? combo.discount_type || 'fixed'
+          : combo.discount_type || 'percentage',
       discount_value: combo.discount_value?.toString() || '',
       active: combo.active,
     });
+    const isLegacyPercentage =
+      combo.price_type === 'calculated' && combo.discount_type === 'percentage';
+    setLegacyPercentageCombo(isLegacyPercentage);
+    setLegacyPercentageValue(combo.discount_value?.toString() || '');
+    setConvertToFixedAmount(false);
     setSlots(
       combo.slots.map((s) => ({
         id: s.id,
@@ -260,6 +324,9 @@ export function CombosView() {
       active: true,
     });
     setSlots([]);
+    setLegacyPercentageCombo(false);
+    setLegacyPercentageValue('');
+    setConvertToFixedAmount(false);
     setShowForm(false);
     setEditingId(null);
   };
@@ -434,6 +501,29 @@ export function CombosView() {
       parseFloat(formData.discount_value) || 0
     )
   );
+  const defaultSlotSelections = defaultComboSelectionsFromSlots(slots, products);
+  const comboProductsSum = defaultSlotSelections.reduce(
+    (sum, selection) => sum + selection.price * selection.quantity,
+    0
+  );
+  const keepLegacyPercentagePreview = keepLegacyPercentageDiscount(
+    formData.price_type,
+    legacyPercentageCombo,
+    convertToFixedAmount
+  );
+  const calculatedPreviewAmount = Number(formData.discount_value);
+  const comboCalculatedPrice = resolveComboPrice(
+    {
+      price_type: 'calculated',
+      discount_type: keepLegacyPercentagePreview ? 'percentage' : 'fixed',
+      discount_value: keepLegacyPercentagePreview
+        ? parseFloat(legacyPercentageValue) || 0
+        : Number.isFinite(calculatedPreviewAmount)
+          ? calculatedPreviewAmount
+          : 0,
+    },
+    defaultSlotSelections
+  );
 
   if (loading) {
     return <ViewLoader />;
@@ -489,7 +579,12 @@ export function CombosView() {
               Exportar Web
             </button>
             <button
-              onClick={() => setShowForm(true)}
+              onClick={() => {
+                setLegacyPercentageCombo(false);
+                setLegacyPercentageValue('');
+                setConvertToFixedAmount(false);
+                setShowForm(true);
+              }}
               className='flex items-center gap-2 px-4 py-2 rounded-lg text-white font-semibold'
               style={{
                 backgroundColor: 'var(--color-primary)',
@@ -573,16 +668,24 @@ export function CombosView() {
                 >
                   Tipo de Precio
                 </label>
-                <div className='flex gap-4'>
+                <div className='flex flex-wrap gap-4'>
                   <label className='flex items-center gap-2 cursor-pointer'>
                     <input
                       type='radio'
                       name='price_type'
                       value='fixed'
                       checked={formData.price_type === 'fixed'}
-                      onChange={() =>
-                        setFormData({ ...formData, price_type: 'fixed' })
-                      }
+                      onChange={() => {
+                        const next = applyPriceTypeChange(formData, 'fixed', {
+                          legacyPercentageCombo,
+                          legacyPercentageValue,
+                          convertToFixedAmount,
+                        });
+                        setFormData(next.form);
+                        setLegacyPercentageCombo(next.legacy.legacyPercentageCombo);
+                        setLegacyPercentageValue(next.legacy.legacyPercentageValue);
+                        setConvertToFixedAmount(next.legacy.convertToFixedAmount);
+                      }}
                       className='w-4 h-4'
                     />
                     <span style={{ color: 'var(--color-text)' }}>
@@ -595,13 +698,48 @@ export function CombosView() {
                       name='price_type'
                       value='markup'
                       checked={formData.price_type === 'markup'}
-                      onChange={() =>
-                        setFormData({ ...formData, price_type: 'markup' })
-                      }
+                      onChange={() => {
+                        const next = applyPriceTypeChange(formData, 'markup', {
+                          legacyPercentageCombo,
+                          legacyPercentageValue,
+                          convertToFixedAmount,
+                        });
+                        setFormData(next.form);
+                        setLegacyPercentageCombo(next.legacy.legacyPercentageCombo);
+                        setLegacyPercentageValue(next.legacy.legacyPercentageValue);
+                        setConvertToFixedAmount(next.legacy.convertToFixedAmount);
+                      }}
                       className='w-4 h-4'
                     />
                     <span style={{ color: 'var(--color-text)' }}>
                       Markup (%)
+                    </span>
+                  </label>
+                  <label className='flex items-center gap-2 cursor-pointer'>
+                    <input
+                      type='radio'
+                      name='price_type'
+                      value='calculated'
+                      checked={formData.price_type === 'calculated'}
+                      onChange={() => {
+                        const next = applyPriceTypeChange(
+                          formData,
+                          'calculated',
+                          {
+                            legacyPercentageCombo,
+                            legacyPercentageValue,
+                            convertToFixedAmount,
+                          }
+                        );
+                        setFormData(next.form);
+                        setLegacyPercentageCombo(next.legacy.legacyPercentageCombo);
+                        setLegacyPercentageValue(next.legacy.legacyPercentageValue);
+                        setConvertToFixedAmount(next.legacy.convertToFixedAmount);
+                      }}
+                      className='w-4 h-4'
+                    />
+                    <span style={{ color: 'var(--color-text)' }}>
+                      Suma de productos − monto fijo
                     </span>
                   </label>
                 </div>
@@ -632,6 +770,144 @@ export function CombosView() {
                       borderColor: 'var(--color-text)',
                     }}
                   />
+                </div>
+              )}
+
+              {formData.price_type === 'calculated' && (
+                <div className='space-y-4'>
+                  {legacyPercentageCombo && !convertToFixedAmount ? (
+                    <div
+                      className='p-3 rounded-lg space-y-2'
+                      style={{
+                        backgroundColor: 'var(--color-background-accent)',
+                      }}
+                    >
+                      <p
+                        className='text-sm'
+                        style={{ color: 'var(--color-text)' }}
+                      >
+                        Este combo usa un descuento porcentual de{' '}
+                        {legacyPercentageValue || '0'}%. Guardar sin convertir
+                        conserva ese porcentaje.
+                      </p>
+                      <label className='flex items-center gap-2 cursor-pointer'>
+                        <input
+                          type='checkbox'
+                          checked={convertToFixedAmount}
+                          onChange={(e) => {
+                            setConvertToFixedAmount(e.target.checked);
+                            if (e.target.checked) {
+                              setFormData({
+                                ...formData,
+                                discount_type: 'fixed',
+                                discount_value: '',
+                              });
+                            }
+                          }}
+                          className='w-4 h-4'
+                        />
+                        <span style={{ color: 'var(--color-text)' }}>
+                          Convertir a monto fijo
+                        </span>
+                      </label>
+                    </div>
+                  ) : (
+                    <div>
+                      <label
+                        className='block text-sm font-medium mb-1'
+                        style={{ color: 'var(--color-text)' }}
+                      >
+                        Monto a restar ($)
+                      </label>
+                      <input
+                        type='number'
+                        required
+                        min='0'
+                        step='0.01'
+                        value={formData.discount_value}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            discount_type: 'fixed',
+                            discount_value: e.target.value,
+                          })
+                        }
+                        className='w-full px-3 py-2 border rounded-lg'
+                        style={{
+                          backgroundColor: 'var(--color-background-accent)',
+                          color: 'var(--color-text)',
+                          borderColor: 'var(--color-text)',
+                        }}
+                        placeholder='200'
+                      />
+                      {legacyPercentageCombo && convertToFixedAmount && (
+                        <button
+                          type='button'
+                          onClick={() => {
+                            setConvertToFixedAmount(false);
+                            setFormData({
+                              ...formData,
+                              discount_type: 'percentage',
+                              discount_value: legacyPercentageValue,
+                            });
+                          }}
+                          className='mt-2 text-sm underline'
+                          style={{ color: 'var(--color-text)' }}
+                        >
+                          Mantener descuento porcentual
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div
+                    className='p-3 rounded-lg space-y-1'
+                    style={{
+                      backgroundColor: 'var(--color-background-accent)',
+                    }}
+                  >
+                    <p
+                      className='text-sm'
+                      style={{ color: 'var(--color-text)' }}
+                    >
+                      Suma de productos por defecto:{' '}
+                      {formatPrice(comboProductsSum)}
+                    </p>
+                    <p
+                      className='text-sm'
+                      style={{ color: 'var(--color-text)' }}
+                    >
+                      {keepLegacyPercentagePreview
+                        ? `Descuento: ${legacyPercentageValue || '0'}%`
+                        : `Monto a restar: ${formatPrice(
+                            Number.isFinite(calculatedPreviewAmount)
+                              ? calculatedPreviewAmount
+                              : 0
+                          )}`}
+                    </p>
+                    <p
+                      className='text-sm font-medium'
+                      style={{ color: 'var(--color-text)' }}
+                    >
+                      Precio final:{' '}
+                      <span
+                        className='font-bold'
+                        style={{ color: 'var(--color-primary)' }}
+                      >
+                        {formatPrice(comboCalculatedPrice)}
+                      </span>
+                    </p>
+                    {!keepLegacyPercentagePreview &&
+                      !isPositiveFiniteRoundedPrice(comboCalculatedPrice) && (
+                        <p
+                          className='text-sm'
+                          style={{ color: 'var(--color-text)' }}
+                        >
+                          El precio final debe ser un número mayor a 0 con los
+                          productos por defecto.
+                        </p>
+                      )}
+                  </div>
                 </div>
               )}
 
