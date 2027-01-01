@@ -67,6 +67,11 @@ import { useCombo, ComboSelection } from '../hooks/useCombo';
 import { useTheme } from '../contexts/ThemeContext';
 import { formatPrice, formatNumber } from '../lib/utils';
 import {
+  capitalizeCustomerName,
+  formatScheduledTimeInput,
+  isValidScheduledTime,
+} from '../lib/posOrderFields';
+import {
   calculatedFixedComboPriceIsSellable,
   defaultComboSelectionsFromSlots,
   pricePartsFromComboSelections,
@@ -519,45 +524,12 @@ export function POSView() {
 
   // Time validation helper
   const isValidTime = useCallback((time: string): boolean => {
-    if (!time) return true; // Empty is valid (optional)
-    const match = time.match(/^(\d{1,2}):(\d{2})$/);
-    if (!match) return false;
-    const hours = parseInt(match[1], 10);
-    const minutes = parseInt(match[2], 10);
-    return hours >= 0 && hours <= 23 && minutes >= 0 && minutes <= 59;
+    return isValidScheduledTime(time);
   }, []);
 
   // Format and validate time input
   const handleTimeChange = useCallback((value: string) => {
-    // Remove non-digits
-    let digits = value.replace(/[^0-9]/g, '');
-
-    // Limit to 4 digits
-    if (digits.length > 4) digits = digits.slice(0, 4);
-
-    // Auto-format with colon
-    let formatted = digits;
-    if (digits.length > 2) {
-      formatted = digits.slice(0, 2) + ':' + digits.slice(2);
-    }
-
-    // Validate and clamp values
-    if (digits.length >= 2) {
-      let hours = parseInt(digits.slice(0, 2), 10);
-      if (hours > 23) hours = 23;
-      const hoursStr = hours.toString().padStart(2, '0');
-
-      if (digits.length > 2) {
-        let minutes = parseInt(digits.slice(2), 10);
-        if (digits.length === 4 && minutes > 59) minutes = 59;
-        const minutesStr = minutes.toString().padStart(digits.length - 2, '0');
-        formatted = hoursStr + ':' + minutesStr;
-      } else {
-        formatted = hoursStr;
-      }
-    }
-
-    setScheduledTime(formatted);
+    setScheduledTime(formatScheduledTimeInput(value));
   }, []);
 
   // Customer info for order
@@ -1889,6 +1861,7 @@ export function POSView() {
 
   const saveOrderEdit = async () => {
     if (!editingKdsOrder) return;
+    if (editScheduledTime && !isValidScheduledTime(editScheduledTime)) return;
 
     try {
       // Calculate new total
@@ -4065,7 +4038,9 @@ export function POSView() {
                 <input
                   type='text'
                   value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
+                  onChange={(e) =>
+                    setCustomerName(capitalizeCustomerName(e.target.value))
+                  }
                   placeholder='Ej: Juan'
                   className='w-full px-3 py-2 rounded-lg border focus:outline-none focus:ring-2'
                   style={{
@@ -5770,16 +5745,29 @@ export function POSView() {
                   Hora de Entrega
                 </label>
                 <input
-                  type='time'
+                  type='text'
+                  inputMode='numeric'
+                  placeholder='HH:MM (ej: 20:30)'
                   value={editScheduledTime}
-                  onChange={(e) => setEditScheduledTime(e.target.value)}
+                  onChange={(e) =>
+                    setEditScheduledTime(formatScheduledTimeInput(e.target.value))
+                  }
                   className='w-full p-3 rounded-lg text-lg'
                   style={{
                     backgroundColor: 'var(--color-background)',
                     color: 'var(--color-text)',
-                    border: '2px solid var(--color-background-accent)',
+                    border: `2px solid ${
+                      editScheduledTime && !isValidScheduledTime(editScheduledTime)
+                        ? '#ef4444'
+                        : 'var(--color-background-accent)'
+                    }`,
                   }}
                 />
+                {editScheduledTime && !isValidScheduledTime(editScheduledTime) && (
+                  <p className='mt-2 text-sm' style={{ color: '#ef4444' }}>
+                    Hora inválida
+                  </p>
+                )}
                 {editScheduledTime && (
                   <button
                     onClick={() => setEditScheduledTime('')}
@@ -5810,7 +5798,9 @@ export function POSView() {
                 <input
                   type='text'
                   value={editCustomerName}
-                  onChange={(e) => setEditCustomerName(e.target.value)}
+                  onChange={(e) =>
+                    setEditCustomerName(capitalizeCustomerName(e.target.value))
+                  }
                   placeholder='Ej: Juan'
                   className='w-full p-3 rounded-lg text-lg'
                   style={{
@@ -6059,7 +6049,11 @@ export function POSView() {
                 </button>
                 <button
                   onClick={saveOrderEdit}
-                  disabled={editModalItems.length === 0}
+                  disabled={
+                    editModalItems.length === 0 ||
+                    (editScheduledTime !== '' &&
+                      !isValidScheduledTime(editScheduledTime))
+                  }
                   className='flex-1 py-4 rounded-lg font-bold text-lg disabled:opacity-50'
                   style={{
                     backgroundColor: 'var(--color-accent)',
