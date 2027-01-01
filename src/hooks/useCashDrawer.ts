@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { db, CashDrawer, CashMovement } from '../lib/indexeddb';
+import { readConfirmedDrawerQuantities } from '../lib/drawerSnapshot';
 
 export interface CashDrawerBill {
   id: string;
@@ -14,7 +15,7 @@ export interface ChangeBreakdown {
 }
 
 const BILL_DENOMINATIONS = [
-  10, 20, 50, 100, 200, 500, 1000, 2000, 10000, 20000,
+  10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000,
 ];
 
 export function useCashDrawer() {
@@ -23,33 +24,40 @@ export function useCashDrawer() {
 
   const initializeBills = useCallback(async () => {
     await db.init();
-    for (const denomination of BILL_DENOMINATIONS) {
-      const existing = await db.getAllByIndex<CashDrawer>(
-        'cash_drawer',
-        'denomination',
-        denomination
-      );
-      if (existing.length === 0) {
-        const newBill: CashDrawer = {
-          id: crypto.randomUUID(),
-          denomination,
-          quantity: 0,
-          updated_at: new Date().toISOString(),
-        };
-        await db.add('cash_drawer', newBill);
+    await db.runReadWrite(['cash_drawer'], async (tx) => {
+      const store = tx.objectStore('cash_drawer');
+      const rows = (await new Promise<CashDrawer[]>((resolve, reject) => {
+        const request = store.getAll();
+        request.onsuccess = () => resolve(request.result as CashDrawer[]);
+        request.onerror = () => reject(request.error);
+      }));
+      const present = new Set(rows.map((row) => row.denomination));
+      for (const denomination of BILL_DENOMINATIONS) {
+        if (present.has(denomination)) continue;
+        await new Promise<void>((resolve, reject) => {
+          const request = store.add({
+            id: crypto.randomUUID(),
+            denomination,
+            quantity: 0,
+            updated_at: new Date().toISOString(),
+          });
+          request.onsuccess = () => resolve();
+          request.onerror = () => reject(request.error);
+        });
       }
-    }
+    });
   }, []);
 
   const loadBills = useCallback(async () => {
     try {
       await db.init();
       await initializeBills();
+      const confirmed = await readConfirmedDrawerQuantities();
       const data = await db.getAll<CashDrawer>('cash_drawer');
       const mapped: CashDrawerBill[] = data.map((d) => ({
         id: d.id,
         denomination: d.denomination,
-        quantity: d.quantity,
+        quantity: confirmed[d.denomination] ?? d.quantity,
         updated_at: d.updated_at,
       }));
       const sorted = mapped.sort((a, b) => b.denomination - a.denomination);
@@ -113,22 +121,27 @@ export function useCashDrawer() {
       await db.init();
       await ensureBillExists(denomination);
 
-      const existing = await db.getAllByIndex<CashDrawer>(
-        'cash_drawer',
-        'denomination',
-        denomination
-      );
-      if (existing.length === 0) throw new Error('Bill not found');
-
-      const currentBill = existing[0];
-      const quantityDiff = quantity - currentBill.quantity;
-
-      const updated: CashDrawer = {
-        ...currentBill,
-        quantity,
-        updated_at: new Date().toISOString(),
-      };
-      await db.put('cash_drawer', updated);
+      let quantityDiff = 0;
+      await db.runReadWrite(['cash_drawer'], async (tx) => {
+        const store = tx.objectStore('cash_drawer');
+        const existing = await new Promise<CashDrawer[]>((resolve, reject) => {
+          const request = store.index('denomination').getAll(denomination);
+          request.onsuccess = () => resolve(request.result as CashDrawer[]);
+          request.onerror = () => reject(request.error);
+        });
+        if (existing.length === 0) throw new Error('Bill not found');
+        const currentBill = existing[0];
+        quantityDiff = quantity - currentBill.quantity;
+        await new Promise<void>((resolve, reject) => {
+          const request = store.put({
+            ...currentBill,
+            quantity,
+            updated_at: new Date().toISOString(),
+          });
+          request.onsuccess = () => resolve();
+          request.onerror = () => reject(request.error);
+        });
+      });
 
       if (logType && quantityDiff !== 0) {
         const buildBillChange = (

@@ -20,6 +20,13 @@ import { useBusiness } from '../contexts/BusinessContext';
 import { syncActiveBranding } from '../lib/businessRegistry';
 import { ViewLoader } from './LoadingScreen';
 import { db, AppSettings, KdsMode, resolveKdsMode } from '../lib/indexeddb';
+import { compressLogoFile } from '../lib/logoImage';
+import { isRemoteVersionNewer } from '../lib/versionCompare';
+import {
+  requestAppUpdateReload,
+  waitForServiceWorkerActivation,
+} from '../lib/appUpdate';
+import { isPosBusy } from '../lib/posBusy';
 
 // Helper function to calculate contrast color (black or white) based on background luminance
 function getContrastColor(hexColor: string): string {
@@ -115,7 +122,6 @@ export function SettingsView() {
       }
     };
     loadSettings();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Auto-save with debounce when user modifies any field
@@ -131,7 +137,12 @@ export function SettingsView() {
       setSaving(true);
       try {
         await updateThemeConfigRef.current(colors);
-        await updateLogoConfigRef.current({ acronym, logo_image: logoImage });
+        if (
+          acronym !== logoConfig.acronym ||
+          logoImage !== logoConfig.logo_image
+        ) {
+          await updateLogoConfigRef.current({ acronym, logo_image: logoImage });
+        }
         const trimmedName = businessName.trim();
         if (trimmedName) {
           await syncActiveBranding({ name: trimmedName });
@@ -179,9 +190,52 @@ export function SettingsView() {
     return () => {
       if (saveTimeoutRef.current) {
         clearTimeout(saveTimeoutRef.current);
+        if (hasUserModifiedRef.current) {
+          void (async () => {
+            try {
+              await updateThemeConfigRef.current(colors);
+              if (
+                acronym !== logoConfig.acronym ||
+                logoImage !== logoConfig.logo_image
+              ) {
+                await updateLogoConfigRef.current({
+                  acronym,
+                  logo_image: logoImage,
+                });
+              }
+              const trimmedName = businessName.trim();
+              if (trimmedName) {
+                await syncActiveBranding({ name: trimmedName });
+                applyLocal({ name: trimmedName });
+              }
+              await db.init();
+              const existingSettings = (await db.get<AppSettings>(
+                'app_settings',
+                'default'
+              )) || {
+                id: 'default',
+                pos_layout_locked: false,
+                updated_at: new Date().toISOString(),
+              };
+              await db.put('app_settings', {
+                ...existingSettings,
+                kds_mode: kdsMode,
+                kds_enabled: kdsMode === 'server',
+                kds_url: kdsUrl,
+                delivery_charge: deliveryCharge,
+                free_delivery_threshold: freeDeliveryThreshold,
+                update_url: updateUrl || undefined,
+                updated_at: new Date().toISOString(),
+              });
+              hasUserModifiedRef.current = false;
+            } catch (error) {
+              console.error('Error saving settings on leave:', error);
+            }
+          })();
+        }
       }
     };
-  }, [isInitialized, colors, acronym, logoImage, businessName, kdsMode, kdsUrl, deliveryCharge, freeDeliveryThreshold, updateUrl, syncThemeToKDS, theme, applyLocal]);
+  }, [isInitialized, colors, acronym, logoImage, businessName, kdsMode, kdsUrl, deliveryCharge, freeDeliveryThreshold, updateUrl, syncThemeToKDS, theme, applyLocal, logoConfig]);
 
   const handleColorChange = (
     mode: 'light' | 'dark',
@@ -204,27 +258,18 @@ export function SettingsView() {
     });
   };
 
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    if (!file.type.match(/^image\/(png|jpg|jpeg|svg\+xml)$/)) {
-      toast.error('Por favor selecciona una imagen PNG, JPG o SVG');
-      return;
-    }
-
-    if (file.size > 2 * 1024 * 1024) {
-      toast.error('La imagen no debe superar 2MB');
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const result = event.target?.result as string;
+    try {
+      const result = await compressLogoFile(file);
       markModified();
       setLogoImage(result);
-    };
-    reader.readAsDataURL(file);
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : 'No se pudo leer la imagen'
+      );
+    }
   };
 
   const handleRemoveLogo = () => {
@@ -292,18 +337,13 @@ export function SettingsView() {
     toast.success(`${t.settings.updateFound}: v${remoteVersion}`);
 
     if ('serviceWorker' in navigator) {
-      const cacheNames = await caches.keys();
-      await Promise.all(cacheNames.map(name => caches.delete(name)));
-
-      const registration = await navigator.serviceWorker.getRegistration();
-      if (registration) {
-        await registration.unregister();
-      }
+      await waitForServiceWorkerActivation();
     }
 
-    setTimeout(() => {
-      window.location.reload();
-    }, 1000);
+    if (isPosBusy()) {
+      toast.info('La actualización se aplicará cuando el POS quede libre.');
+    }
+    requestAppUpdateReload();
   };
 
   const handleCheckForUpdates = async () => {
@@ -339,7 +379,7 @@ export function SettingsView() {
       }
 
       // 5. Compare versions
-      if (remoteVersion !== __APP_VERSION__) {
+      if (isRemoteVersionNewer(remoteVersion, __APP_VERSION__)) {
         await applyUpdate(remoteVersion);
       } else {
         toast.info(t.settings.noUpdateAvailable);

@@ -30,16 +30,34 @@ const updateManifestVersion = (): Plugin => {
       }
 
     },
-    generateBundle() {
-      // Emit sw.js with the version placeholder replaced, so the output
-      // gets a unique cache name per deploy while the source keeps the placeholder.
+    generateBundle(_options, bundle) {
+      // Emit sw.js with the version and the full JS/CSS precache list,
+      // including lazy chunks that index.html does not reference.
       const swPath = path.resolve(__dirname, 'public/sw.js');
       try {
-        const swContent = fs.readFileSync(swPath, 'utf-8');
+        const assetUrls = Object.keys(bundle)
+          .filter((fileName) => fileName.endsWith('.js') || fileName.endsWith('.css'))
+          .sort()
+          .map((fileName) => `./${fileName}`);
+        const precacheUrls = [
+          './',
+          './index.html',
+          './manifest.json',
+          './icon-192.png',
+          './icon-512.png',
+          ...assetUrls,
+        ];
+        const swContent = fs
+          .readFileSync(swPath, 'utf-8')
+          .replace(/__APP_VERSION__/g, packageJson.version)
+          .replace(
+            "const PRECACHE_URLS = ['__SSB_PRECACHE__'];",
+            `const PRECACHE_URLS = ${JSON.stringify(precacheUrls)};`
+          );
         this.emitFile({
           type: 'asset',
           fileName: 'sw.js',
-          source: swContent.replace(/__APP_VERSION__/g, packageJson.version),
+          source: swContent,
         });
       } catch (error) {
         console.error('Error injecting version into sw.js:', error);

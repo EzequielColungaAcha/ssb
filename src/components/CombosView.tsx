@@ -1232,13 +1232,16 @@ export function CombosView() {
                                       if (slot.is_dynamic) {
                                         toggleProductInSlot(index, product.id);
                                       } else {
-                                        updateSlot(index, 'product_ids', [
-                                          product.id,
-                                        ]);
-                                        updateSlot(
-                                          index,
-                                          'default_product_id',
-                                          product.id
+                                        setSlots((current) =>
+                                          current.map((slot, slotIndex) =>
+                                            slotIndex === index
+                                              ? {
+                                                  ...slot,
+                                                  product_ids: [product.id],
+                                                  default_product_id: product.id,
+                                                }
+                                              : slot
+                                          )
                                         );
                                       }
                                     }}

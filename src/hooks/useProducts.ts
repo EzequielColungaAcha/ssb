@@ -103,7 +103,31 @@ export function useProducts() {
   const deleteProduct = async (id: string) => {
     try {
       await db.init();
-      await db.delete('products', id);
+      await db.runReadWrite(['products', 'product_materia_prima'], async (tx) => {
+        const links = await new Promise<Array<{ id: string }>>(
+          (resolve, reject) => {
+            const request = tx
+              .objectStore('product_materia_prima')
+              .index('product_id')
+              .getAll(id);
+            request.onsuccess = () =>
+              resolve(request.result as Array<{ id: string }>);
+            request.onerror = () => reject(request.error);
+          }
+        );
+        for (const link of links) {
+          await new Promise<void>((resolve, reject) => {
+            const request = tx.objectStore('product_materia_prima').delete(link.id);
+            request.onsuccess = () => resolve();
+            request.onerror = () => reject(request.error);
+          });
+        }
+        await new Promise<void>((resolve, reject) => {
+          const request = tx.objectStore('products').delete(id);
+          request.onsuccess = () => resolve();
+          request.onerror = () => reject(request.error);
+        });
+      });
       await loadProducts();
     } catch (error) {
       console.error('Error deleting product:', error);

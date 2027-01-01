@@ -18,6 +18,7 @@ import { toast } from 'sonner';
 import { useProducts } from '../hooks/useProducts';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
 import { Product, AppSettings, db } from '../lib/indexeddb';
+import { availableRecipeStock, snapshotFromCatalog } from '../lib/saleStock';
 import { formatPrice, formatNumber } from '../lib/utils';
 import {
   estimateDraftProductCost,
@@ -51,7 +52,6 @@ export function ProductsView() {
     getProductMateriaPrimaCached,
     setProductMateriaPrima,
     calculateProductCost,
-    calculateAvailableStock,
     productMPCache,
   } = useMateriaPrima();
   const [productStocks, setProductStocks] = useState<Record<string, number>>(
@@ -168,18 +168,21 @@ export function ProductsView() {
         return;
       }
 
-      const entries = await Promise.all(
-        materiaPrimaProducts.map(async (product) => {
-          const available = await calculateAvailableStock(product.id);
-          return [product.id, available] as const;
-        })
+      const snapshot = snapshotFromCatalog(
+        products,
+        materiaPrima,
+        productMPCache
       );
+      const entries = materiaPrimaProducts.map((product) => {
+        const available = availableRecipeStock(product.id, snapshot);
+        return [product.id, available] as const;
+      });
 
       setProductStocks(Object.fromEntries(entries));
     };
 
     loadStocks();
-  }, [products, calculateAvailableStock]);
+  }, [products, materiaPrima, productMPCache]);
 
   // Calculate minimum sale prices (base price + min variable ingredient prices)
   useEffect(() => {

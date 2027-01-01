@@ -52,15 +52,39 @@ import {
   db,
   AppSettings,
   Sale,
+  SaleItem,
   Combo,
-  MateriaPrima,
   KdsMode,
   KDSOrder,
   KDSOrderItem,
   resolveKdsMode,
 } from '../lib/indexeddb';
 import { useProducts } from '../hooks/useProducts';
-import { useSales } from '../hooks/useSales';
+import {
+  applySaleEdit,
+  checkoutSale,
+  KDS_POST_WITHOUT_ID_MESSAGE,
+  listPendingKdsSales,
+  markSaleKdsPostWithoutId,
+  markSaleKdsSync,
+  persistedKdsOrderId,
+  readPersistedSaleForKds,
+  saleBlocksRepeatKdsPost,
+  settleUnpaidSale,
+  toCheckoutItems,
+  updateSaleMeta,
+  usableKdsOrderId,
+} from '../lib/saleCheckout';
+import { buildCurrentSaleKdsPayload } from '../lib/kdsResend';
+import { putKdsOrderEdit } from '../lib/kdsEditSync';
+import { planSaleEdit } from '../lib/saleEditMatch';
+import {
+  availableRecipeStock,
+  cartCanFulfill,
+  snapshotFromCatalog,
+  type StockLine,
+} from '../lib/saleStock';
+import { setPosCartOpen, setPosCheckoutBusy } from '../lib/posBusy';
 import { useCashDrawer, ChangeBreakdown } from '../hooks/useCashDrawer';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
 import { useCombo, ComboSelection } from '../hooks/useCombo';
@@ -113,7 +137,7 @@ interface IngredientInfo {
   selected_quantity?: number;
 }
 
-const BILLS = [10, 20, 50, 100, 200, 500, 1000, 2000, 10000, 20000];
+const BILLS = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
 
 interface SortableProductItemProps {
   product: Product;
@@ -409,21 +433,16 @@ function SortableCategory({
   );
 }
 
-export function POSView() {
+export function POSView({ visible = true }: { visible?: boolean }) {
   const {
     products,
     loading,
     refresh: refreshProducts,
-    updateProduct,
-    updateStock,
   } = useProducts();
-  const { sales, createSale, updateSale } = useSales();
-  const { calculateOptimalChange, processChange, processCashReceived } =
-    useCashDrawer();
+  const { calculateOptimalChange, refresh: refreshCashDrawer } = useCashDrawer();
   const {
-    checkStockAvailability,
-    calculateAvailableStock,
     refresh: refreshMateriaPrima,
+    refreshCache: refreshMateriaPrimaCache,
     getProductMateriaPrimaCached,
     materiaPrima,
     productMPCache,
@@ -433,6 +452,7 @@ export function POSView() {
     getDefaultSelections,
     getSlotProducts,
     updateCombosOrder,
+    refresh: refreshCombos,
   } = useCombo();
   const { syncThemeToKDS } = useTheme();
 
@@ -450,6 +470,20 @@ export function POSView() {
   const [productStocks, setProductStocks] = useState<Record<string, number>>(
     {}
   );
+  const [productStocksReady, setProductStocksReady] = useState(false);
+  const checkoutAttemptRef = useRef<string | null>(null);
+  const kdsRetryRef = useRef<null | (() => Promise<void>)>(null);
+  const retryUnsyncedKdsSalesRef = useRef<() => Promise<void>>(async () => {});
+  const catalogRefreshRef = useRef({
+    refreshProducts,
+    refreshMateriaPrima,
+    refreshMateriaPrimaCache,
+    refreshCombos,
+    refreshCashDrawer,
+    loadSettings: async () => {},
+    loadNextSaleNumber: async () => {},
+  });
+  const [kdsSendFailed, setKdsSendFailed] = useState(false);
   const [productMinPrices, setProductMinPrices] = useState<
     Record<string, number>
   >({});
@@ -544,6 +578,7 @@ export function POSView() {
   const [showEditModal, setShowEditModal] = useState(false);
   const [editingKdsOrder, setEditingKdsOrder] = useState<KDSOrder | null>(null);
   const [editModalItems, setEditModalItems] = useState<KDSOrderItem[]>([]);
+  const [editOriginalItems, setEditOriginalItems] = useState<KDSOrderItem[]>([]);
   const [editScheduledTime, setEditScheduledTime] = useState<string>('');
   const [editCustomerName, setEditCustomerName] = useState<string>('');
   const [editOrderType, setEditOrderType] = useState<'pickup' | 'delivery'>(
@@ -643,23 +678,59 @@ export function POSView() {
     return settings?.event_mode === true;
   };
 
+  const posSnapshot = useMemo(
+    () => snapshotFromCatalog(products, materiaPrima, productMPCache),
+    [products, materiaPrima, productMPCache]
+  );
+
+  const cartStockLines = useCallback((items: CartItem[]): StockLine[] => {
+    const lines: StockLine[] = [];
+    for (const item of items) {
+      if (item.isCombo && item.comboSelections) {
+        for (let q = 0; q < item.quantity; q++) {
+          for (const selection of item.comboSelections) {
+            lines.push({
+              productId: selection.productId,
+              quantity: 1,
+              removedIngredients: selection.removedIngredients,
+              variableIngredients: selection.variableIngredients,
+            });
+          }
+        }
+      } else {
+        lines.push({
+          productId: item.id,
+          quantity: item.quantity,
+          removedIngredients: item.removedIngredients,
+          variableIngredients: item.variableIngredients,
+        });
+      }
+    }
+    return lines;
+  }, []);
+
   const loadStocks = useCallback(async () => {
     const materiaPrimaProducts = products.filter((p) => p.uses_materia_prima);
 
     if (materiaPrimaProducts.length === 0) {
       setProductStocks({});
+      setProductStocksReady(true);
       return;
     }
 
-    const entries = await Promise.all(
-      materiaPrimaProducts.map(async (product) => {
-        const available = await calculateAvailableStock(product.id);
-        return [product.id, available] as const;
-      })
+    const snapshot = snapshotFromCatalog(
+      products,
+      materiaPrima,
+      productMPCache
     );
+    const entries = materiaPrimaProducts.map((product) => {
+      const available = availableRecipeStock(product.id, snapshot);
+      return [product.id, available] as const;
+    });
 
     setProductStocks(Object.fromEntries(entries));
-  }, [products, calculateAvailableStock]);
+    setProductStocksReady(true);
+  }, [products, materiaPrima, productMPCache]);
 
   // Calculate minimum prices for products with variable ingredients (using cache - sync)
   useEffect(() => {
@@ -699,9 +770,26 @@ export function POSView() {
 
   const getProductStock = (product: Product) => {
     if (product.uses_materia_prima) {
+      if (!productStocksReady) return Number.POSITIVE_INFINITY;
       return productStocks[product.id] || 0;
     }
     return product.stock;
+  };
+
+  const defaultVariableIngredients = (
+    productId: string
+  ): VariableIngredientSelection[] => {
+    return getProductMateriaPrimaCached(productId)
+      .filter((link) => link.is_variable)
+      .map((link) => {
+        const mp = materiaPrima.find((item) => item.id === link.materia_prima_id);
+        return {
+          materia_prima_id: link.materia_prima_id,
+          name: mp?.name || 'Desconocido',
+          quantity: link.default_quantity ?? link.min_quantity ?? 1,
+          unit_price: link.price_per_unit ?? 0,
+        };
+      });
   };
 
   const getBurgerType = (productName: string): 'simple' | 'double' | 'triple' => {
@@ -753,36 +841,29 @@ export function POSView() {
     removedIngredients: string[] = [],
     variableIngredients?: VariableIngredientSelection[]
   ) => {
-    const removedKey = removedIngredients.sort().join(',');
+    const removedKey = [...removedIngredients].sort().join(',');
     const variableKey = variableIngredients
       ? variableIngredients.map((v) => `${v.materia_prima_id}:${v.quantity}`).join(',')
       : '';
     const fullKey = `${removedKey}|${variableKey}`;
 
     // Find existing item with same product AND same customizations
-    const existing = cart.find((item) => {
-      const itemRemovedKey = item.removedIngredients.sort().join(',');
-      const itemVariableKey = item.variableIngredients
-        ? item.variableIngredients.map((v) => `${v.materia_prima_id}:${v.quantity}`).join(',')
-        : '';
-      const itemFullKey = `${itemRemovedKey}|${itemVariableKey}`;
-      return item.id === product.id && itemFullKey === fullKey;
-    });
-
-    const newQuantity = existing ? existing.quantity + 1 : 1;
-    const availableStock = getProductStock(product);
-
-    if (newQuantity > availableStock) {
-      toast.error('Stock insuficiente');
+    const proposedLines = [
+      ...cartStockLines(cart),
+      {
+        productId: product.id,
+        quantity: 1,
+        removedIngredients,
+        variableIngredients,
+      },
+    ];
+    if (!cartCanFulfill(proposedLines, posSnapshot)) {
+      toast.error(
+        product.uses_materia_prima
+          ? 'Materia prima insuficiente para este producto'
+          : 'Stock insuficiente'
+      );
       return;
-    }
-
-    if (product.uses_materia_prima) {
-      const hasStock = await checkStockAvailability(product.id);
-      if (!hasStock) {
-        toast.error('Materia prima insuficiente para este producto');
-        return;
-      }
     }
 
     // Calculate additional price from variable ingredients
@@ -795,7 +876,7 @@ export function POSView() {
 
     setCart((prevCart) => {
       const prevExisting = prevCart.find((item) => {
-        const itemRemovedKey = item.removedIngredients.sort().join(',');
+        const itemRemovedKey = [...item.removedIngredients].sort().join(',');
         const itemVariableKey = item.variableIngredients
           ? item.variableIngredients.map((v) => `${v.materia_prima_id}:${v.quantity}`).join(',')
           : '';
@@ -961,7 +1042,10 @@ export function POSView() {
     setComboSlotProducts(slotProducts);
 
     // Get default selections
-    const defaults = await getDefaultSelections(combo);
+    const defaults = (await getDefaultSelections(combo)).map((selection) => ({
+      ...selection,
+      variableIngredients: defaultVariableIngredients(selection.productId),
+    }));
     setComboSelections(defaults);
     setComboPrice(priceFromComboSelections(combo, defaults));
 
@@ -991,6 +1075,7 @@ export function POSView() {
             productName: product.name,
             productPrice: product.price,
             removedIngredients: [],
+            variableIngredients: defaultVariableIngredients(product.id),
           };
           break;
         }
@@ -1013,7 +1098,10 @@ export function POSView() {
     return selections
       .map((s) => {
         const removed = (s.removedIngredients || []).slice().sort().join(',');
-        return `${s.slotId}:${s.productId}:${removed}`;
+        const variable = (s.variableIngredients || [])
+          .map((item) => `${item.materia_prima_id}:${item.quantity}`)
+          .join(',');
+        return `${s.slotId}:${s.productId}:${removed}:${variable}`;
       })
       .join('|');
   };
@@ -1056,19 +1144,28 @@ export function POSView() {
       }
     }
 
-    // Validate stock for each product
-    for (const [productId, required] of stockRequirements) {
-      const product = products.find((p) => p.id === productId);
-      if (!product) continue;
-
-      const available = product.uses_materia_prima
-        ? await calculateAvailableStock(productId)
-        : product.stock;
-
-      if (required > available) {
-        toast.error('Stock insuficiente');
-        return;
-      }
+    const proposedCombo: CartItem = {
+      id: customizingCombo.id,
+      name: customizingCombo.name,
+      price: 0,
+      category: 'combos',
+      stock: 0,
+      active: true,
+      production_cost: 0,
+      uses_materia_prima: false,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      quantity: 1,
+      cartItemId: 'preview',
+      removedIngredients: [],
+      isCombo: true,
+      comboId: customizingCombo.id,
+      comboName: customizingCombo.name,
+      comboSelections,
+    };
+    if (!cartCanFulfill(cartStockLines([...cart, proposedCombo]), posSnapshot)) {
+      toast.error('Stock insuficiente');
+      return;
     }
 
     // Create signature for the new combo
@@ -1199,36 +1296,25 @@ export function POSView() {
           }
         }
 
-        // Validate stock for each product
-        for (const [productId, required] of stockRequirements) {
-          const product = products.find((p) => p.id === productId);
-          if (!product) continue;
-
-          const available = product.uses_materia_prima
-            ? await calculateAvailableStock(productId)
-            : product.stock;
-
-          if (required > available) {
-            toast.error('Stock insuficiente');
-            return;
-          }
+        const proposedCart = cart.map((item) =>
+          item.cartItemId === cartItemId ? { ...item, quantity } : item
+        );
+        if (!cartCanFulfill(cartStockLines(proposedCart), posSnapshot)) {
+          toast.error('Stock insuficiente');
+          return;
         }
       }
     } else {
-      // Regular product stock check
-      const availableStock = getProductStock(cartItem);
-
-      if (quantity > availableStock) {
-        toast.error('Stock insuficiente');
+      const proposedCart = cart.map((item) =>
+        item.cartItemId === cartItemId ? { ...item, quantity } : item
+      );
+      if (!cartCanFulfill(cartStockLines(proposedCart), posSnapshot)) {
+        toast.error(
+          cartItem.uses_materia_prima
+            ? 'Materia prima insuficiente para esta cantidad'
+            : 'Stock insuficiente'
+        );
         return;
-      }
-
-      if (cartItem.uses_materia_prima) {
-        const hasStock = await checkStockAvailability(cartItem.id);
-        if (!hasStock) {
-          toast.error('Materia prima insuficiente para esta cantidad');
-          return;
-        }
       }
     }
 
@@ -1301,81 +1387,136 @@ export function POSView() {
     setBillHistory([]);
   };
 
-  const sendToKDS = async (
-    saleNumber: string,
-    items: Array<{
-      product_id: string;
-      product_name: string;
-      product_price: number;
-      production_cost: number;
-      quantity: number;
-      removedIngredients: string[];
-      category: string;
-      combo_name?: string;
-      variableIngredients?: VariableIngredientSelection[];
-    }>,
-    total: number,
-    scheduledTimeISO?: string,
-    customerNameParam?: string,
-    orderTypeParam?: 'pickup' | 'delivery',
-    deliveryAddressParam?: string
-  ) => {
+  const sendToKDS = async (sale: Sale): Promise<boolean> => {
     try {
       await db.init();
+      const persisted = await readPersistedSaleForKds(sale.id);
+      if (!persisted) return false;
+      const currentSale = persisted.sale;
       const settings = await db.get<AppSettings>('app_settings', 'default');
       const mode = resolveKdsMode(settings);
+      const storedOrderId = persistedKdsOrderId(currentSale);
 
-      if (mode === 'off') return;
+      if (mode === 'off') return true;
 
-      const orderData = {
-        sale_number: saleNumber,
-        items: items.map((item) => ({
-          product_name: item.product_name,
-          quantity: item.quantity,
-          product_price: item.product_price,
-          removed_ingredients: item.removedIngredients || [],
-          combo_name: item.combo_name || null,
-          category: item.category || 'otros',
-          variable_ingredients: item.variableIngredients?.map((v) => ({
-            name: v.name,
-            quantity: v.quantity,
-          })) || null,
-        })),
-        total,
-        payment_method: paymentMethod,
-        scheduled_time: scheduledTimeISO,
-        customer_name: customerNameParam || null,
-        order_type: orderTypeParam || null,
-        delivery_address:
-          orderTypeParam === 'delivery' ? deliveryAddressParam || null : null,
-        created_at: new Date().toISOString(),
-      };
+      if (mode === 'server' && saleBlocksRepeatKdsPost(currentSale)) {
+        return false;
+      }
+
+      await markSaleKdsSync(currentSale.id, 'pending', storedOrderId);
+
+      const orderData = await buildCurrentSaleKdsPayload(currentSale.id);
+      if (!orderData) return false;
 
       if (mode === 'local') {
-        // Store order locally in IndexedDB
         const localOrder: KDSOrder = {
-          id: crypto.randomUUID(),
+          id: storedOrderId || crypto.randomUUID(),
           ...orderData,
           status: 'pending',
         } as KDSOrder;
         await db.put('kds_orders', localOrder);
+        await markSaleKdsSync(currentSale.id, 'synced', localOrder.id);
         await fetchKdsOrders();
-      } else {
-        // Server mode — POST to remote KDS
-        if (!settings?.kds_url) return;
-        const response = await fetch(`${settings.kds_url}/api/orders`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(orderData),
-        });
+        return true;
+      }
+
+      if (!settings?.kds_url) {
+        await markSaleKdsSync(currentSale.id, 'failed');
+        return false;
+      }
+      if (storedOrderId) {
+        const response = await fetch(
+          `${settings.kds_url}/api/orders/${storedOrderId}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(orderData),
+          }
+        );
         if (!response.ok) {
-          console.error('Failed to send order to KDS:', response.statusText);
-        } else {
-          await fetchKdsOrders();
+          await markSaleKdsSync(currentSale.id, 'failed', storedOrderId);
+          return false;
+        }
+        await markSaleKdsSync(currentSale.id, 'synced', storedOrderId);
+        await fetchKdsOrders();
+        return true;
+      }
+
+      const response = await fetch(`${settings.kds_url}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(orderData),
+      });
+      if (!response.ok) {
+        await markSaleKdsSync(currentSale.id, 'failed');
+        return false;
+      }
+      let orderId: string | undefined;
+      try {
+        const payload = await response.json();
+        orderId =
+          usableKdsOrderId(payload?.order?.id) || usableKdsOrderId(payload?.id);
+      } catch {
+        orderId = undefined;
+      }
+      if (!orderId) {
+        await markSaleKdsPostWithoutId(currentSale.id);
+        return false;
+      }
+      await markSaleKdsSync(currentSale.id, 'synced', orderId);
+      await fetchKdsOrders();
+      return true;
+    } catch (error) {
+      console.error('Error sending order to KDS:', error);
+      await markSaleKdsSync(sale.id, 'failed');
+      return false;
+    }
+  };
+
+  const retryUnsyncedKdsSales = async () => {
+    try {
+      const pendingSales = await listPendingKdsSales();
+      if (pendingSales.length === 0) return;
+      let anyFailed = false;
+      for (const sale of pendingSales) {
+        const sent = await sendToKDS(sale);
+        if (!sent) anyFailed = true;
+      }
+      if (anyFailed) {
+        setKdsSendFailed(true);
+        kdsRetryRef.current = async () => {
+          await retryUnsyncedKdsSales();
+        };
+        toast.error('Hay pedidos que no llegaron a cocina');
+      } else {
+        setKdsSendFailed(false);
+        kdsRetryRef.current = null;
+      }
+    } catch (error) {
+      console.error('Error retrying KDS sync:', error);
+    }
+  };
+  retryUnsyncedKdsSalesRef.current = retryUnsyncedKdsSales;
+
+  const pruneCompletedLocalKdsOrders = async () => {
+    try {
+      await db.init();
+      const completed = await db.getAllByIndex<KDSOrder>(
+        'kds_orders',
+        'status',
+        'completed'
+      );
+      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      for (const order of completed) {
+        const finishedAt = new Date(
+          order.finished_at || order.created_at
+        ).getTime();
+        if (finishedAt < cutoff) {
+          await db.delete('kds_orders', order.id);
         }
       }
     } catch (error) {
-      console.error('Error sending order to KDS:', error);
+      console.error('Error pruning local KDS orders:', error);
     }
   };
 
@@ -1399,18 +1540,26 @@ export function POSView() {
     const mode = resolveKdsMode(settings);
 
     if (mode === 'off') {
-      console.log('fetchKdsOrders: skipped (disabled)');
       return;
     }
 
     if (mode === 'local') {
       try {
-        const allOrders = await db.getAll<KDSOrder>('kds_orders');
-        const activeOrders = allOrders.filter(
-          (o) => o.status === 'pending' || o.status === 'on_delivery'
+        const pending = await db.getAllByIndex<KDSOrder>(
+          'kds_orders',
+          'status',
+          'pending'
         );
-        setKdsOrders(sortKdsOrders(activeOrders));
-        console.log('fetchKdsOrders (local): loaded', activeOrders.length, 'orders');
+        const onDelivery = await db.getAllByIndex<KDSOrder>(
+          'kds_orders',
+          'status',
+          'on_delivery'
+        );
+        const activeOrders = [...pending, ...onDelivery];
+        const nextOrders = sortKdsOrders(activeOrders);
+        setKdsOrders((prev) =>
+          JSON.stringify(prev) === JSON.stringify(nextOrders) ? prev : nextOrders
+        );
       } catch (error) {
         console.error('Error loading local KDS orders:', error);
       }
@@ -1420,11 +1569,8 @@ export function POSView() {
     // Server mode
     const effectiveKdsUrl = settings?.kds_url || '';
     if (!effectiveKdsUrl) {
-      console.log('fetchKdsOrders: skipped (no URL)');
       return;
     }
-
-    console.log('fetchKdsOrders: fetching from', effectiveKdsUrl);
 
     try {
       // Fetch pending and on_delivery orders
@@ -1453,8 +1599,10 @@ export function POSView() {
           }
         });
 
-        setKdsOrders(sortKdsOrders(orders));
-        console.log('fetchKdsOrders: received', orders.length, 'orders');
+        const nextOrders = sortKdsOrders(orders);
+        setKdsOrders((prev) =>
+          JSON.stringify(prev) === JSON.stringify(nextOrders) ? prev : nextOrders
+        );
       } else {
         console.error(
           'fetchKdsOrders: request failed',
@@ -1483,13 +1631,11 @@ export function POSView() {
     const mode = resolveKdsMode(settings);
 
     if (mode !== 'server') {
-      console.log('KDS WebSocket: skipped (mode is not server)');
       return;
     }
 
     const effectiveKdsUrl = settings?.kds_url || '';
     if (!effectiveKdsUrl) {
-      console.log('KDS WebSocket: no URL configured');
       return;
     }
 
@@ -1500,15 +1646,14 @@ export function POSView() {
 
     // Convert HTTP URL to WebSocket URL
     const wsUrl = effectiveKdsUrl.replace(/^http/, 'ws');
-    console.log('KDS WebSocket: connecting to', wsUrl);
     setKdsConnectionStatus('connecting');
 
     try {
       const ws = new WebSocket(wsUrl);
 
       ws.onopen = () => {
-        console.log('KDS WebSocket connected');
         setKdsConnectionStatus('connected');
+        void syncThemeToKDS();
       };
 
       ws.onmessage = (event) => {
@@ -1580,7 +1725,7 @@ export function POSView() {
       };
 
       ws.onclose = () => {
-        console.log('KDS WebSocket disconnected');
+        if (kdsWsRef.current !== ws) return;
         kdsWsRef.current = null;
         setKdsConnectionStatus('disconnected');
         // Attempt to reconnect after 3 seconds while the POS is still watching orders
@@ -1600,7 +1745,7 @@ export function POSView() {
     } catch (error) {
       console.error('Error creating KDS WebSocket:', error);
     }
-  }, []);
+  }, [syncThemeToKDS]);
 
   const updateKdsOrderStatus = async (
     orderId: string,
@@ -1618,11 +1763,15 @@ export function POSView() {
 
         if (kdsOrder && kdsOrder.order_type === 'delivery') {
           try {
-            const matchingSale = sales.find(
-              (s) => s.sale_number === kdsOrder.sale_number
+            await db.init();
+            const matchingSale = await db.getByIndex<Sale>(
+              'sales',
+              'sale_number',
+              kdsOrder.sale_number
             );
             if (matchingSale) {
-              await updateSale(matchingSale.id, {
+              await db.put('sales', {
+                ...matchingSale,
                 delivered_at: new Date().toISOString(),
               });
             }
@@ -1803,14 +1952,18 @@ export function POSView() {
 
   const loadOrderForEdit = async (order: KDSOrder) => {
     try {
-      // Deep copy items for editing
       const items = order.items.map((item) => ({
+        ...item,
+        removed_ingredients: [...(item.removed_ingredients || [])],
+      }));
+      const originalItems = items.map((item) => ({
         ...item,
         removed_ingredients: [...(item.removed_ingredients || [])],
       }));
 
       setEditingKdsOrder(order);
       setEditModalItems(items);
+      setEditOriginalItems(originalItems);
 
       // Set scheduled time if exists
       if (order.scheduled_time) {
@@ -1839,6 +1992,7 @@ export function POSView() {
     setShowEditModal(false);
     setEditingKdsOrder(null);
     setEditModalItems([]);
+    setEditOriginalItems([]);
     setEditScheduledTime('');
     setEditCustomerName('');
     setEditOrderType('pickup');
@@ -1864,13 +2018,20 @@ export function POSView() {
     if (editScheduledTime && !isValidScheduledTime(editScheduledTime)) return;
 
     try {
-      // Calculate new total
-      const newTotal = editModalItems.reduce(
-        (sum, item) => sum + item.product_price * item.quantity,
-        0
+      await db.init();
+      const sale = await db.getByIndex<Sale>(
+        'sales',
+        'sale_number',
+        editingKdsOrder.sale_number
+      );
+      if (!sale) throw new Error('Venta no encontrada');
+
+      const saleItems = await db.getAllByIndex<SaleItem>(
+        'sale_items',
+        'sale_id',
+        sale.id
       );
 
-      // Convert scheduled time to ISO if set
       let scheduledTimeISO: string | null = null;
       if (editScheduledTime) {
         const today = new Date();
@@ -1882,49 +2043,180 @@ export function POSView() {
         scheduledTimeISO = today.toISOString();
       }
 
-      const updatePayload = {
-        items: editModalItems,
-        total: newTotal,
-        scheduled_time: scheduledTimeISO,
-        customer_name: editCustomerName || null,
+      const plan = planSaleEdit(saleItems, editModalItems, editOriginalItems);
+      if (plan.kind === 'rejected') {
+        throw new Error(plan.message);
+      }
+
+      const keptTotal = sale.total_amount;
+      const persistedKdsItems: KDSOrderItem[] = saleItems.map((item) => ({
+        line_id: item.line_id,
+        product_id: item.product_id,
+        product_name: item.product_name,
+        product_price: item.product_price,
+        quantity: item.quantity,
+        removed_ingredients: item.removed_ingredients || [],
+        combo_name: item.combo_name || null,
+        combo_instance_id: item.combo_instance_id || null,
+        combo_slot_index: item.combo_slot_index,
+        combo_unit_price: item.combo_unit_price,
+        category: item.category,
+        variable_ingredients: item.variable_ingredients || null,
+      }));
+      const kdsItemsForSave =
+        plan.kind === 'metadata' ? persistedKdsItems : editModalItems;
+      const nextItems = plan.kind === 'items' ? plan.items : [];
+      const comboPrices = new Map<string, number>();
+      let standalone = 0;
+      for (const item of nextItems) {
+        if (item.combo_instance_id && item.combo_unit_price !== undefined) {
+          if (!comboPrices.has(item.combo_instance_id)) {
+            comboPrices.set(item.combo_instance_id, item.combo_unit_price);
+          }
+        } else {
+          standalone += item.product_price * item.quantity;
+        }
+      }
+      const editedTotal =
+        plan.kind === 'metadata'
+          ? keptTotal
+          : standalone +
+            [...comboPrices.values()].reduce((sum, price) => sum + price, 0) +
+            (sale.delivery_charge || 0);
+
+      const kdsOrder: KDSOrder = {
+        ...editingKdsOrder,
+        items: kdsItemsForSave,
+        total: editedTotal,
+        scheduled_time: scheduledTimeISO || undefined,
+        customer_name: editCustomerName || undefined,
         order_type: editOrderType,
         delivery_address:
-          editOrderType === 'delivery' ? editDeliveryAddress || null : null,
+          editOrderType === 'delivery'
+            ? editDeliveryAddress || undefined
+            : undefined,
       };
 
-      if (kdsMode === 'local') {
-        await db.init();
-        const existing = await db.get<KDSOrder>('kds_orders', editingKdsOrder.id);
-        if (existing) {
-          await db.put('kds_orders', { ...existing, ...updatePayload });
-        }
-        toast.success(`Pedido #${editingKdsOrder.sale_number} actualizado`);
-        closeEditModal();
-        fetchKdsOrders();
-        return;
-      }
-
-      // Server mode
-      if (!kdsUrl) return;
-      const response = await fetch(
-        `${kdsUrl}/api/orders/${editingKdsOrder.id}`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updatePayload),
-        }
-      );
-
-      if (response.ok) {
-        toast.success(`Pedido #${editingKdsOrder.sale_number} actualizado`);
-        closeEditModal();
-        fetchKdsOrders();
+      if (plan.kind === 'metadata') {
+        await updateSaleMeta({
+          saleId: sale.id,
+          scheduledTime: scheduledTimeISO,
+          customerName: editCustomerName || null,
+          orderType: editOrderType,
+          deliveryAddress:
+            editOrderType === 'delivery' ? editDeliveryAddress || null : null,
+          kdsOrder,
+          writeLocalKds: kdsMode === 'local',
+        });
       } else {
-        throw new Error('Failed to update order');
+        await applySaleEdit({
+          saleId: sale.id,
+          items: plan.items,
+          scheduledTime: scheduledTimeISO,
+          customerName: editCustomerName || null,
+          orderType: editOrderType,
+          deliveryAddress:
+            editOrderType === 'delivery' ? editDeliveryAddress || null : null,
+          kdsOrder,
+          writeLocalKds: kdsMode === 'local',
+        });
       }
+
+      const buildCurrentEditPayload = async () => {
+        const current = await readPersistedSaleForKds(sale.id);
+        if (!current) throw new Error('Venta no encontrada');
+        const orderId =
+          persistedKdsOrderId(current.sale) ||
+          usableKdsOrderId(editingKdsOrder.id);
+        return {
+          orderId: orderId || '',
+          blocked: saleBlocksRepeatKdsPost(current.sale) || !orderId,
+          payload: {
+            items: current.items.map((item) => ({
+              line_id: item.line_id,
+              product_id: item.product_id,
+              product_name: item.product_name,
+              product_price: item.product_price,
+              quantity: item.quantity,
+              removed_ingredients: item.removed_ingredients || [],
+              combo_name: item.combo_name || null,
+              combo_instance_id: item.combo_instance_id || null,
+              combo_slot_index: item.combo_slot_index,
+              combo_unit_price: item.combo_unit_price,
+              category: item.category,
+              variable_ingredients: item.variable_ingredients || null,
+            })),
+            total: current.sale.total_amount,
+            scheduled_time: current.sale.scheduled_time || null,
+            customer_name: current.sale.customer_name || null,
+            order_type: current.sale.order_type || null,
+            delivery_address:
+              current.sale.order_type === 'delivery'
+                ? current.sale.delivery_address || null
+                : null,
+          },
+        };
+      };
+
+      if (kdsMode === 'server') {
+        if (!kdsUrl) throw new Error('KDS sin URL');
+        const currentEdit = await buildCurrentEditPayload();
+        if (currentEdit.blocked) {
+          toast.error(KDS_POST_WITHOUT_ID_MESSAGE);
+          setKdsSendFailed(true);
+          closeEditModal();
+          return;
+        }
+        const synced = await putKdsOrderEdit(
+          kdsUrl,
+          currentEdit.orderId,
+          currentEdit.payload
+        );
+        if (!synced) {
+          toast.error(
+            'El pedido se actualizó en la caja, pero no llegó a cocina. Reintentá el envío.'
+          );
+          setKdsSendFailed(true);
+          kdsRetryRef.current = async () => {
+            const latest = await buildCurrentEditPayload();
+            if (latest.blocked) {
+              toast.error(KDS_POST_WITHOUT_ID_MESSAGE);
+              return;
+            }
+            const retried = await putKdsOrderEdit(
+              kdsUrl,
+              latest.orderId,
+              latest.payload
+            );
+            if (!retried) {
+              toast.error('El pedido no llegó a cocina');
+              return;
+            }
+            await markSaleKdsSync(sale.id, 'synced', latest.orderId);
+            setKdsSendFailed(false);
+            kdsRetryRef.current = null;
+            toast.success('El pedido llegó a cocina');
+          };
+          closeEditModal();
+          await refreshProducts();
+          await refreshMateriaPrima();
+          return;
+        }
+        await markSaleKdsSync(sale.id, 'synced', editingKdsOrder.id);
+      } else {
+        await markSaleKdsSync(sale.id, 'synced', editingKdsOrder.id);
+      }
+
+      toast.success(`Pedido #${editingKdsOrder.sale_number} actualizado`);
+      closeEditModal();
+      fetchKdsOrders();
+      await refreshProducts();
+      await refreshMateriaPrima();
     } catch (error) {
       console.error('Error saving order edit:', error);
-      toast.error('Error al guardar los cambios');
+      toast.error(
+        error instanceof Error ? error.message : 'Error al guardar los cambios'
+      );
     }
   };
 
@@ -2071,6 +2363,7 @@ export function POSView() {
                 combo_instance_id: comboInstanceId,
                 combo_slot_index: selIndex,
                 combo_unit_price: cartItem.price, // Store actual combo price
+                variableIngredients: selection.variableIngredients,
               });
             }
           }
@@ -2111,198 +2404,70 @@ export function POSView() {
         scheduledTimeISO = today.toISOString();
       }
 
-      const saleData = await createSale(
-        items,
+      if (orderType === 'delivery' && !deliveryAddress.trim()) {
+        toast.error('La dirección de entrega es obligatoria');
+        return;
+      }
+
+      if (!checkoutAttemptRef.current) {
+        checkoutAttemptRef.current = crypto.randomUUID();
+      }
+
+      const checkoutItems = toCheckoutItems(items);
+      const saleData = await checkoutSale({
+        checkoutId: checkoutAttemptRef.current,
+        items: checkoutItems,
         paymentMethod,
-        paymentMethod === 'cash' ? cashReceived : undefined,
-        undefined,
-        billsChangeData,
-        scheduledTimeISO,
-        customerName || undefined,
+        cashReceived: paymentMethod === 'cash' ? cashReceived : undefined,
+        billsChange: billsChangeData,
+        billHistory: paymentMethod === 'cash' ? billHistory : undefined,
+        changeBreakdown:
+          paymentMethod === 'cash' ? changeBreakdown || undefined : undefined,
+        scheduledTime: scheduledTimeISO,
+        customerName: customerName || undefined,
         orderType,
-        orderType === 'delivery' ? deliveryAddress || undefined : undefined,
-        currentDeliveryCharge > 0 ? currentDeliveryCharge : undefined
-      );
+        deliveryAddress:
+          orderType === 'delivery' ? deliveryAddress || undefined : undefined,
+        deliveryCharge:
+          currentDeliveryCharge > 0 ? currentDeliveryCharge : undefined,
+        eventMode: skipMateriaPrimaDeduction,
+      });
+      checkoutAttemptRef.current = null;
 
-      // Aggregate all stock deductions before applying
-      const productStockDeductions = new Map<string, number>();
-      const materiaPrimaDeductions = new Map<string, number>();
-
-      // Helper to aggregate materia prima deductions for a product (using cache - sync)
-      const aggregateMateriaPrimaForProduct = (
-        productId: string,
-        quantity: number,
-        removedIngredients?: string[],
-        variableIngredients?: VariableIngredientSelection[]
-      ) => {
-        const links = getProductMateriaPrimaCached(productId);
-
-        // First pass: collect variable ingredient quantities for linked calculations
-        const variableQuantities = new Map<string, number>();
-        for (const link of links) {
-          if (link.is_variable) {
-            const varIng = variableIngredients?.find(
-              (v) => v.materia_prima_id === link.materia_prima_id
-            );
-            if (varIng) {
-              variableQuantities.set(link.materia_prima_id, varIng.quantity);
-            }
-          }
-        }
-
-        for (const link of links) {
-          // Skip if this ingredient was removed
-          if (removedIngredients && removedIngredients.length > 0) {
-            const mp = materiaPrima.find((m) => m.id === link.materia_prima_id);
-            if (mp && removedIngredients.includes(mp.name)) {
-              continue;
-            }
-          }
-
-          // Handle variable quantity ingredients
-          if (link.is_variable) {
-            const varIng = variableIngredients?.find(
-              (v) => v.materia_prima_id === link.materia_prima_id
-            );
-            if (varIng) {
-              const current =
-                materiaPrimaDeductions.get(link.materia_prima_id) || 0;
-              materiaPrimaDeductions.set(
-                link.materia_prima_id,
-                current + varIng.quantity * quantity
-              );
-            }
-            continue;
-          }
-
-          // Handle linked ingredients (dependent on variable ingredient quantity)
-          // Formula: (parentQty * multiplier + offset) * orderQuantity
-          if (link.linked_to && link.linked_multiplier) {
-            const parentQty = variableQuantities.get(link.linked_to);
-            if (parentQty !== undefined) {
-              const linkedQty =
-                (parentQty * link.linked_multiplier + (link.quantity || 0)) *
-                quantity;
-              const current =
-                materiaPrimaDeductions.get(link.materia_prima_id) || 0;
-              materiaPrimaDeductions.set(
-                link.materia_prima_id,
-                current + linkedQty
-              );
-            }
-            continue;
-          }
-
-          const current =
-            materiaPrimaDeductions.get(link.materia_prima_id) || 0;
-          materiaPrimaDeductions.set(
-            link.materia_prima_id,
-            current + link.quantity * quantity
-          );
-        }
-      };
-
-      // Process regular cart items
-      for (const item of cart) {
-        if (item.isCombo) continue;
-
-        if (item.uses_materia_prima) {
-          aggregateMateriaPrimaForProduct(
-            item.id,
-            item.quantity,
-            item.removedIngredients,
-            item.variableIngredients
-          );
-        } else {
-          const current = productStockDeductions.get(item.id) || 0;
-          productStockDeductions.set(item.id, current + item.quantity);
-        }
-      }
-
-      // Process combo items
-      const comboItems = cart.filter(
-        (item) => item.isCombo && item.comboSelections
-      );
-
-      for (const comboItem of comboItems) {
-        for (const selection of comboItem.comboSelections!) {
-          const product = products.find((p) => p.id === selection.productId);
-          if (!product) continue;
-
-          if (product.uses_materia_prima) {
-            aggregateMateriaPrimaForProduct(
-              selection.productId,
-              comboItem.quantity,
-              selection.removedIngredients || [],
-              selection.variableIngredients
-            );
+      const sentToKds = await sendToKDS(saleData);
+      if (!sentToKds) {
+        const failedSale = await db.get<Sale>('sales', saleData.id);
+        const missingId = !!failedSale && saleBlocksRepeatKdsPost(failedSale);
+        setKdsSendFailed(true);
+        kdsRetryRef.current = async () => {
+          const retried = await sendToKDS(saleData);
+          if (retried) {
+            setKdsSendFailed(false);
+            kdsRetryRef.current = null;
+            toast.success('El pedido llegó a cocina');
           } else {
-            const current =
-              productStockDeductions.get(selection.productId) || 0;
-            productStockDeductions.set(
-              selection.productId,
-              current + comboItem.quantity
+            const latest = await db.get<Sale>('sales', saleData.id);
+            toast.error(
+              latest && saleBlocksRepeatKdsPost(latest)
+                ? KDS_POST_WITHOUT_ID_MESSAGE
+                : 'El pedido no llegó a cocina'
             );
           }
-        }
-      }
-
-      // Apply all product stock deductions
-      for (const [productId, quantity] of productStockDeductions) {
-        await updateStock(productId, -quantity);
-      }
-
-      // Apply all materia prima deductions
-      if (!skipMateriaPrimaDeduction) {
-        for (const [mpId, quantity] of materiaPrimaDeductions) {
-          const mp = await db.get<MateriaPrima>('materia_prima', mpId);
-          if (mp) {
-            const newStock = mp.stock - quantity;
-            if (newStock >= 0) {
-              await db.put('materia_prima', {
-                ...mp,
-                stock: newStock,
-                updated_at: new Date().toISOString(),
-              });
-            }
-          }
-        }
-      }
-
-      if (paymentMethod === 'cash' && saleData) {
-        const billsReceivedData = await processCashReceived(
-          billHistory,
-          saleData.id
-        );
-
-        if (changeBreakdown && changeBreakdown.length > 0) {
-          await processChange(changeBreakdown, saleData.id);
-        }
-
-        const updatedSale = {
-          ...saleData,
-          bills_received: billsReceivedData,
         };
-        await db.init();
-        await db.put('sales', updatedSale);
-      }
-
-      if (saleData) {
-        await sendToKDS(
-          saleData.sale_number,
-          items,
-          total,
-          scheduledTimeISO,
-          customerName || undefined,
-          orderType,
-          deliveryAddress || undefined
+        toast.error(
+          missingId
+            ? KDS_POST_WITHOUT_ID_MESSAGE
+            : 'La venta se guardó, pero el pedido no llegó a cocina'
         );
-        // Sync theme to KDS with each sale to ensure KDS has latest theme
-        await syncThemeToKDS();
+      } else {
+        setKdsSendFailed(false);
       }
 
       await refreshProducts();
       await refreshMateriaPrima();
+      if (paymentMethod === 'cash') {
+        await refreshCashDrawer();
+      }
       // No need to call loadStocks here: it will run after products change via the effect.
 
       // If editing, mark the old KDS order as completed
@@ -2323,9 +2488,11 @@ export function POSView() {
       setDeliveryAddress('');
       setNextSaleNumber((prev) => (prev !== null ? prev + 1 : prev));
 
-      toast.success(
-        editingOrderId ? '¡Pedido actualizado!' : '¡Venta completada!'
-      );
+      if (sentToKds) {
+        toast.success(
+          editingOrderId ? '¡Pedido actualizado!' : '¡Venta completada!'
+        );
+      }
     } catch (error) {
       console.error('Error completing sale:', error);
       toast.error('Error al completar la venta');
@@ -2390,6 +2557,7 @@ export function POSView() {
                 combo_instance_id: comboInstanceId,
                 combo_slot_index: selIndex,
                 combo_unit_price: cartItem.price, // Store actual combo price
+                variableIngredients: selection.variableIngredients,
               });
             }
           }
@@ -2419,175 +2587,58 @@ export function POSView() {
         scheduledTimeISO = today.toISOString();
       }
 
-      const saleData = await createSale(
-        items,
-        'unpaid',
-        undefined,
-        undefined,
-        undefined,
-        scheduledTimeISO,
-        customerName || undefined,
+      if (orderType === 'delivery' && !deliveryAddress.trim()) {
+        toast.error('La dirección de entrega es obligatoria');
+        return;
+      }
+
+      if (!checkoutAttemptRef.current) {
+        checkoutAttemptRef.current = crypto.randomUUID();
+      }
+
+      const checkoutItems = toCheckoutItems(items);
+      const saleData = await checkoutSale({
+        checkoutId: checkoutAttemptRef.current,
+        items: checkoutItems,
+        paymentMethod: 'unpaid',
+        scheduledTime: scheduledTimeISO,
+        customerName: customerName || undefined,
         orderType,
-        orderType === 'delivery' ? deliveryAddress || undefined : undefined,
-        currentDeliveryCharge > 0 ? currentDeliveryCharge : undefined
-      );
+        deliveryAddress:
+          orderType === 'delivery' ? deliveryAddress || undefined : undefined,
+        deliveryCharge:
+          currentDeliveryCharge > 0 ? currentDeliveryCharge : undefined,
+        eventMode: skipMateriaPrimaDeduction,
+      });
+      checkoutAttemptRef.current = null;
 
-      // Aggregate all stock deductions before applying
-      const productStockDeductions = new Map<string, number>();
-      const materiaPrimaDeductions = new Map<string, number>();
-
-      // Helper to aggregate materia prima deductions for a product (using cache - sync)
-      const aggregateMateriaPrimaForProduct = (
-        productId: string,
-        quantity: number,
-        removedIngredients?: string[],
-        variableIngredients?: VariableIngredientSelection[]
-      ) => {
-        const links = getProductMateriaPrimaCached(productId);
-
-        // First pass: collect variable ingredient quantities for linked calculations
-        const variableQuantities = new Map<string, number>();
-        for (const link of links) {
-          if (link.is_variable) {
-            const varIng = variableIngredients?.find(
-              (v) => v.materia_prima_id === link.materia_prima_id
-            );
-            if (varIng) {
-              variableQuantities.set(link.materia_prima_id, varIng.quantity);
-            }
-          }
-        }
-
-        for (const link of links) {
-          // Skip if this ingredient was removed
-          if (removedIngredients && removedIngredients.length > 0) {
-            const mp = materiaPrima.find((m) => m.id === link.materia_prima_id);
-            if (mp && removedIngredients.includes(mp.name)) {
-              continue;
-            }
-          }
-
-          // Handle variable quantity ingredients
-          if (link.is_variable) {
-            const varIng = variableIngredients?.find(
-              (v) => v.materia_prima_id === link.materia_prima_id
-            );
-            if (varIng) {
-              const current =
-                materiaPrimaDeductions.get(link.materia_prima_id) || 0;
-              materiaPrimaDeductions.set(
-                link.materia_prima_id,
-                current + varIng.quantity * quantity
-              );
-            }
-            continue;
-          }
-
-          // Handle linked ingredients (dependent on variable ingredient quantity)
-          // Formula: (parentQty * multiplier + offset) * orderQuantity
-          if (link.linked_to && link.linked_multiplier) {
-            const parentQty = variableQuantities.get(link.linked_to);
-            if (parentQty !== undefined) {
-              const linkedQty =
-                (parentQty * link.linked_multiplier + (link.quantity || 0)) *
-                quantity;
-              const current =
-                materiaPrimaDeductions.get(link.materia_prima_id) || 0;
-              materiaPrimaDeductions.set(
-                link.materia_prima_id,
-                current + linkedQty
-              );
-            }
-            continue;
-          }
-
-          const current =
-            materiaPrimaDeductions.get(link.materia_prima_id) || 0;
-          materiaPrimaDeductions.set(
-            link.materia_prima_id,
-            current + link.quantity * quantity
-          );
-        }
-      };
-
-      // Process regular cart items
-      for (const item of cart) {
-        if (item.isCombo) continue;
-
-        if (item.uses_materia_prima) {
-          aggregateMateriaPrimaForProduct(
-            item.id,
-            item.quantity,
-            item.removedIngredients,
-            item.variableIngredients
-          );
-        } else {
-          const current = productStockDeductions.get(item.id) || 0;
-          productStockDeductions.set(item.id, current + item.quantity);
-        }
-      }
-
-      // Process combo items
-      const comboItems = cart.filter(
-        (item) => item.isCombo && item.comboSelections
-      );
-
-      for (const comboItem of comboItems) {
-        for (const selection of comboItem.comboSelections!) {
-          const product = products.find((p) => p.id === selection.productId);
-          if (!product) continue;
-
-          if (product.uses_materia_prima) {
-            aggregateMateriaPrimaForProduct(
-              selection.productId,
-              comboItem.quantity,
-              selection.removedIngredients || [],
-              selection.variableIngredients
-            );
+      const sentToKds = await sendToKDS(saleData);
+      if (!sentToKds) {
+        const failedSale = await db.get<Sale>('sales', saleData.id);
+        const missingId = !!failedSale && saleBlocksRepeatKdsPost(failedSale);
+        setKdsSendFailed(true);
+        kdsRetryRef.current = async () => {
+          const retried = await sendToKDS(saleData);
+          if (retried) {
+            setKdsSendFailed(false);
+            kdsRetryRef.current = null;
+            toast.success('El pedido llegó a cocina');
           } else {
-            const current =
-              productStockDeductions.get(selection.productId) || 0;
-            productStockDeductions.set(
-              selection.productId,
-              current + comboItem.quantity
+            const latest = await db.get<Sale>('sales', saleData.id);
+            toast.error(
+              latest && saleBlocksRepeatKdsPost(latest)
+                ? KDS_POST_WITHOUT_ID_MESSAGE
+                : 'El pedido no llegó a cocina'
             );
           }
-        }
-      }
-
-      // Apply all product stock deductions
-      for (const [productId, quantity] of productStockDeductions) {
-        await updateStock(productId, -quantity);
-      }
-
-      // Apply all materia prima deductions
-      if (!skipMateriaPrimaDeduction) {
-        for (const [mpId, quantity] of materiaPrimaDeductions) {
-          const mp = await db.get<MateriaPrima>('materia_prima', mpId);
-          if (mp) {
-            const newStock = mp.stock - quantity;
-            if (newStock >= 0) {
-              await db.put('materia_prima', {
-                ...mp,
-                stock: newStock,
-                updated_at: new Date().toISOString(),
-              });
-            }
-          }
-        }
-      }
-
-      // Send to KDS if enabled
-      if (saleData) {
-        await sendToKDS(
-          saleData.sale_number,
-          items,
-          total,
-          scheduledTimeISO,
-          customerName,
-          orderType,
-          deliveryAddress
+        };
+        toast.error(
+          missingId
+            ? KDS_POST_WITHOUT_ID_MESSAGE
+            : 'El pedido se guardó, pero no llegó a cocina'
         );
+      } else {
+        setKdsSendFailed(false);
       }
 
       // Reset state
@@ -2606,7 +2657,9 @@ export function POSView() {
       await refreshProducts();
       await refreshMateriaPrima();
 
-      toast.success('¡Pedido enviado sin pago!');
+      if (sentToKds) {
+        toast.success('¡Pedido enviado sin pago!');
+      }
     } catch (error) {
       console.error('Error sending unpaid order:', error);
       toast.error('Error al enviar el pedido');
@@ -2695,29 +2748,30 @@ export function POSView() {
     if (!sale) return;
 
     try {
-      const updates: Partial<Sale> = {
-        payment_method: kdsMarkPaymentMethod,
-      };
+      const billsChange: Record<number, number> | undefined =
+        kdsMarkPaymentMethod === 'cash' && kdsMarkChangeBreakdown
+          ? Object.fromEntries(
+              kdsMarkChangeBreakdown.map((bill) => [
+                bill.bill_value,
+                bill.quantity,
+              ])
+            )
+          : undefined;
 
-      if (kdsMarkPaymentMethod === 'cash') {
-        updates.cash_received = kdsMarkCashReceived;
-        updates.change_given = kdsMarkChange;
-        if (kdsMarkChangeBreakdown) {
-          const billsChange: Record<string, number> = {};
-          kdsMarkChangeBreakdown.forEach((b) => {
-            billsChange[b.bill_value.toString()] = b.quantity;
-          });
-          updates.bills_change = billsChange;
-        }
-        const billsReceived: Record<string, number> = {};
-        kdsMarkBillHistory.forEach((bill) => {
-          billsReceived[bill.toString()] =
-            (billsReceived[bill.toString()] || 0) + 1;
-        });
-        updates.bills_received = billsReceived;
-      }
-
-      await updateSale(sale.id, updates);
+      await settleUnpaidSale({
+        saleId: sale.id,
+        paymentMethod: kdsMarkPaymentMethod,
+        cashReceived:
+          kdsMarkPaymentMethod === 'cash' ? kdsMarkCashReceived : undefined,
+        billHistory:
+          kdsMarkPaymentMethod === 'cash' ? kdsMarkBillHistory : undefined,
+        changeBreakdown:
+          kdsMarkPaymentMethod === 'cash'
+            ? kdsMarkChangeBreakdown || undefined
+            : undefined,
+        billsChange,
+      });
+      await refreshCashDrawer();
 
       // Update local tracking
       setKdsUnpaidSales((prev) => {
@@ -2736,20 +2790,28 @@ export function POSView() {
 
   // Load unpaid sales for KDS orders
   useEffect(() => {
-    if (showKdsPanel && kdsOrders.length > 0) {
-      const saleNumbers = kdsOrders.map((o) => o.sale_number);
+    if (!(showKdsPanel && kdsOrders.length > 0)) return;
+    let cancelled = false;
+    const loadUnpaid = async () => {
+      await db.init();
       const unpaidMap: Record<string, Sale> = {};
-      sales.forEach((sale) => {
-        if (
-          saleNumbers.includes(sale.sale_number) &&
-          sale.payment_method === 'unpaid'
-        ) {
-          unpaidMap[sale.sale_number] = sale;
+      for (const order of kdsOrders) {
+        const sale = await db.getByIndex<Sale>(
+          'sales',
+          'sale_number',
+          order.sale_number
+        );
+        if (sale?.payment_method === 'unpaid') {
+          unpaidMap[order.sale_number] = sale;
         }
-      });
-      setKdsUnpaidSales(unpaidMap);
-    }
-  }, [showKdsPanel, kdsOrders, sales]);
+      }
+      if (!cancelled) setKdsUnpaidSales(unpaidMap);
+    };
+    void loadUnpaid();
+    return () => {
+      cancelled = true;
+    };
+  }, [showKdsPanel, kdsOrders]);
 
   const canComplete = () => {
     if (cart.length === 0) return false;
@@ -2778,16 +2840,26 @@ export function POSView() {
     async (productsToSave?: Product[]) => {
       const list = productsToSave ?? sortedProducts;
       try {
-        await Promise.all(
-          list.map((product, index) =>
-            updateProduct(product.id, { ...product, display_order: index })
-          )
-        );
+        await db.init();
+        await db.runReadWrite(['products'], async (tx) => {
+          for (const [index, product] of list.entries()) {
+            await new Promise<void>((resolve, reject) => {
+              const request = tx.objectStore('products').put({
+                ...product,
+                display_order: index,
+                updated_at: new Date().toISOString(),
+              });
+              request.onsuccess = () => resolve();
+              request.onerror = () => reject(request.error);
+            });
+          }
+        });
+        await refreshProducts();
       } catch (error) {
         console.error('Error saving product order:', error);
       }
     },
-    [sortedProducts, updateProduct]
+    [sortedProducts, refreshProducts]
   );
 
   const handleDragEnd = async (event: DragEndEvent) => {
@@ -2889,6 +2961,11 @@ export function POSView() {
   const loadNextSaleNumber = useCallback(async () => {
     try {
       await db.init();
+      const settings = await db.get<AppSettings>('app_settings', 'default');
+      if (settings?.next_sale_number && settings.next_sale_number > 0) {
+        setNextSaleNumber(settings.next_sale_number);
+        return;
+      }
       const allSales = await db.getAll<Sale>('sales');
       const lastSaleNumber =
         allSales.length > 0
@@ -2904,6 +2981,16 @@ export function POSView() {
       console.error('Error loading next sale number:', error);
     }
   }, []);
+
+  catalogRefreshRef.current = {
+    refreshProducts,
+    refreshMateriaPrima,
+    refreshMateriaPrimaCache,
+    refreshCombos,
+    refreshCashDrawer,
+    loadSettings,
+    loadNextSaleNumber,
+  };
 
   const toggleLayoutLock = useCallback(async () => {
     try {
@@ -2952,6 +3039,18 @@ export function POSView() {
     loadNextSaleNumber();
     // we no longer use global events for lock/save
   }, [loadSettings, loadNextSaleNumber]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const refresh = catalogRefreshRef.current;
+    void refresh.refreshProducts();
+    void refresh.refreshMateriaPrima();
+    void refresh.refreshMateriaPrimaCache();
+    void refresh.refreshCombos();
+    void refresh.refreshCashDrawer();
+    void refresh.loadSettings();
+    void refresh.loadNextSaleNumber();
+  }, [visible]);
 
   useEffect(() => {
     const sorted = [...products].sort((a, b) => {
@@ -3028,27 +3127,25 @@ export function POSView() {
           // Get products for this slot (use product_ids for both dynamic and fixed slots)
           const slotProductIds = slot.product_ids || [];
 
-          // Find the best available stock among the slot's products
           let slotHasAvailableProduct = false;
-          let bestProductStock = 0;
+          let slotUnits = 0;
           for (const productId of slotProductIds) {
             const product = products.find((p) => p.id === productId);
             if (!product || !product.active) continue;
 
             const stock = product.uses_materia_prima
-              ? productStocks[productId] || 0
+              ? productStocksReady
+                ? productStocks[productId] || 0
+                : Number.POSITIVE_INFINITY
               : product.stock;
 
             if (stock > 0) {
               slotHasAvailableProduct = true;
             }
-            if (stock > bestProductStock) {
-              bestProductStock = stock;
-            }
+            slotUnits += stock;
           }
 
-          // Divide by slot quantity (each combo uses slot.quantity units from that slot)
-          const slotAvailable = Math.floor(bestProductStock / (slot.quantity || 1));
+          const slotAvailable = Math.floor(slotUnits / (slot.quantity || 1));
           if (slotAvailable < minSlotStock) {
             minSlotStock = slotAvailable;
           }
@@ -3069,7 +3166,7 @@ export function POSView() {
     };
 
     calculateComboStock();
-  }, [activeCombos, products, productStocks]);
+  }, [activeCombos, products, productStocks, productStocksReady]);
 
   // Keep the KDS order count current while the POS is open
   useEffect(() => {
@@ -3081,12 +3178,17 @@ export function POSView() {
 
     kdsWatchingRef.current = true;
     fetchKdsOrders();
+    void retryUnsyncedKdsSalesRef.current();
 
     if (kdsMode === 'server') {
       connectKdsWebSocket();
-      kdsPollingRef.current = setInterval(fetchKdsOrders, 10000);
+      kdsPollingRef.current = setInterval(() => {
+        if (kdsWsRef.current?.readyState === WebSocket.OPEN) return;
+        void fetchKdsOrders();
+      }, 10000);
     } else if (kdsMode === 'local') {
       kdsPollingRef.current = setInterval(fetchKdsOrders, 3000);
+      void pruneCompletedLocalKdsOrders();
     }
 
     return () => {
@@ -3111,6 +3213,15 @@ export function POSView() {
     };
   }, [kdsMode, fetchKdsOrders, connectKdsWebSocket]);
 
+  useEffect(() => {
+    setPosCartOpen(cart.length > 0);
+    setPosCheckoutBusy(processing);
+    return () => {
+      setPosCartOpen(false);
+      setPosCheckoutBusy(false);
+    };
+  }, [cart.length, processing]);
+
   // Focus address input when editing modal opens
   useEffect(() => {
     if (kdsEditingAddress && kdsAddressInputRef.current) {
@@ -3124,6 +3235,30 @@ export function POSView() {
 
   if (loading) return <ViewLoader />;
 
+  const kdsRetryBanner = kdsSendFailed ? (
+    <div
+      className='mx-4 mt-4 p-3 rounded-lg flex items-center justify-between gap-3'
+      style={{
+        backgroundColor: 'var(--color-background-accent)',
+        color: 'var(--color-text)',
+      }}
+    >
+      <span>El pedido no llegó a cocina.</span>
+      <button
+        onClick={() => {
+          void kdsRetryRef.current?.();
+        }}
+        className='px-3 py-2 rounded-lg font-semibold'
+        style={{
+          backgroundColor: 'var(--color-primary)',
+          color: 'var(--color-on-primary)',
+        }}
+      >
+        Reenviar
+      </button>
+    </div>
+  ) : null;
+
   return (
     <DndContext
       sensors={sensors}
@@ -3132,9 +3267,11 @@ export function POSView() {
       onDragEnd={handleDragEnd}
     >
       <div
-        className='flex h-screen'
+        className='flex flex-col h-screen'
         style={{ backgroundColor: 'var(--color-background)' }}
       >
+        {kdsRetryBanner}
+        <div className='flex flex-1 min-h-0'>
         <div className='flex-1 overflow-auto scrollbar-hide relative'>
           {/* Sticky Filter Container */}
           <div
@@ -3391,14 +3528,18 @@ export function POSView() {
                               key={product.id}
                               product={product}
                               isLocked={isLayoutLocked}
-                              onAddToCart={(p) => addToCart(p)}
+                              onAddToCart={(p) => handleProductLongPress(p)}
                               onLongPress={handleProductLongPress}
                               getStock={getProductStock}
                               displayPrice={getDisplayPrice(product)}
                               hasRemovableIngredients={productsWithRemovableIngredients.has(
                                 product.id
                               )}
-                              isOutOfStock={getProductStock(product) <= 0}
+                              isOutOfStock={
+                                product.uses_materia_prima && !productStocksReady
+                                  ? false
+                                  : getProductStock(product) <= 0
+                              }
                             />
                           ))}
                         </div>
@@ -4176,6 +4317,7 @@ export function POSView() {
             </div>
           )}
         </div>
+        </div>
       </div>
 
       {/* KDS Orders Panel */}
@@ -4465,11 +4607,34 @@ export function POSView() {
 
                           Object.entries(comboGroups).forEach(
                             ([comboName, allItems]) => {
-                              const comboSize = detectComboSize(allItems);
                               const instances: {
                                 item: KDSOrderItem;
                                 originalIndex: number;
                               }[][] = [];
+
+                              if (allItems.some((item) => item.combo_instance_id)) {
+                                const byInstance = new Map<
+                                  string,
+                                  KDSOrderItem[]
+                                >();
+                                for (const item of allItems) {
+                                  const key =
+                                    item.combo_instance_id || item.line_id || item.product_name;
+                                  const list = byInstance.get(key) || [];
+                                  list.push(item);
+                                  byInstance.set(key, list);
+                                }
+                                for (const instanceItems of byInstance.values()) {
+                                  instances.push(
+                                    instanceItems.map((item) => ({
+                                      item,
+                                      originalIndex: order.items.indexOf(item),
+                                    }))
+                                  );
+                                }
+                                comboItemIndex += allItems.length;
+                              } else {
+                              const comboSize = detectComboSize(allItems);
 
                               // Split items into individual combo instances
                               for (
@@ -4487,6 +4652,7 @@ export function POSView() {
                                 instances.push(instanceItems);
                               }
                               comboItemIndex += allItems.length;
+                              }
 
                               // Group identical instances
                               const instanceMap = new Map<
@@ -5649,6 +5815,158 @@ export function POSView() {
                                   );
                                 })}
                               </div>
+                            </div>
+                          );
+                        })()}
+
+                        {(() => {
+                          const variableLinks = getProductMateriaPrimaCached(
+                            selection.productId
+                          ).filter((link) => link.is_variable);
+                          if (variableLinks.length === 0) return null;
+                          return (
+                            <div className='mt-3 space-y-2'>
+                              {variableLinks.map((link) => {
+                                const selected =
+                                  selection.variableIngredients?.find(
+                                    (item) =>
+                                      item.materia_prima_id ===
+                                      link.materia_prima_id
+                                  );
+                                const quantity =
+                                  selected?.quantity ??
+                                  link.default_quantity ??
+                                  1;
+                                const mp = materiaPrima.find(
+                                  (item) => item.id === link.materia_prima_id
+                                );
+                                return (
+                                  <div
+                                    key={link.materia_prima_id}
+                                    className='flex items-center justify-between gap-2'
+                                  >
+                                    <span
+                                      className='text-sm'
+                                      style={{ color: 'var(--color-text)' }}
+                                    >
+                                      {mp?.name || 'Ingrediente'}
+                                    </span>
+                                    <div className='flex items-center gap-2'>
+                                      <button
+                                        onClick={() => {
+                                          const next = Math.max(
+                                            link.min_quantity ?? 0,
+                                            quantity - 1
+                                          );
+                                          setComboSelections((prev) =>
+                                            prev.map((sel) => {
+                                              const matching = prev.filter(
+                                                (item) =>
+                                                  item.slotId === slot.id
+                                              );
+                                              if (
+                                                sel.slotId !== slot.id ||
+                                                matching.indexOf(sel) !==
+                                                  selIndex
+                                              ) {
+                                                return sel;
+                                              }
+                                              const others = (
+                                                sel.variableIngredients || []
+                                              ).filter(
+                                                (item) =>
+                                                  item.materia_prima_id !==
+                                                  link.materia_prima_id
+                                              );
+                                              return {
+                                                ...sel,
+                                                variableIngredients: [
+                                                  ...others,
+                                                  {
+                                                    materia_prima_id:
+                                                      link.materia_prima_id,
+                                                    name:
+                                                      mp?.name ||
+                                                      'Ingrediente',
+                                                    quantity: next,
+                                                    unit_price:
+                                                      link.price_per_unit ?? 0,
+                                                  },
+                                                ],
+                                              };
+                                            })
+                                          );
+                                        }}
+                                        className='w-8 h-8 rounded-lg font-bold'
+                                        style={{
+                                          backgroundColor:
+                                            'var(--color-primary)',
+                                          color: 'var(--color-on-primary)',
+                                        }}
+                                      >
+                                        -
+                                      </button>
+                                      <span className='w-6 text-center font-bold'>
+                                        {quantity}
+                                      </span>
+                                      <button
+                                        onClick={() => {
+                                          const next = Math.min(
+                                            link.max_quantity ?? 99,
+                                            quantity + 1
+                                          );
+                                          setComboSelections((prev) =>
+                                            prev.map((sel) => {
+                                              const matching = prev.filter(
+                                                (item) =>
+                                                  item.slotId === slot.id
+                                              );
+                                              if (
+                                                sel.slotId !== slot.id ||
+                                                matching.indexOf(sel) !==
+                                                  selIndex
+                                              ) {
+                                                return sel;
+                                              }
+                                              const others = (
+                                                sel.variableIngredients || []
+                                              ).filter(
+                                                (item) =>
+                                                  item.materia_prima_id !==
+                                                  link.materia_prima_id
+                                              );
+                                              return {
+                                                ...sel,
+                                                variableIngredients: [
+                                                  ...others,
+                                                  {
+                                                    materia_prima_id:
+                                                      link.materia_prima_id,
+                                                    name:
+                                                      mp?.name ||
+                                                      'Ingrediente',
+                                                    quantity: next,
+                                                    unit_price:
+                                                      link.price_per_unit ?? 0,
+                                                  },
+                                                ],
+                                              };
+                                            })
+                                          );
+                                        }}
+                                        className='w-8 h-8 rounded-lg font-bold'
+                                        style={{
+                                          backgroundColor:
+                                            'var(--color-primary)',
+                                          color: 'var(--color-on-primary)',
+                                        }}
+                                      >
+                                        +
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
                             </div>
                           );
                         })()}

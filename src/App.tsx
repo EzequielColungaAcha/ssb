@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { lazy, Suspense, useState, useEffect } from 'react';
 import {
   Store,
   Package,
@@ -18,16 +18,69 @@ import { LogoProvider, useLogo } from './contexts/LogoContext';
 import { BusinessProvider } from './contexts/BusinessContext';
 import { BusinessSwitcher } from './components/BusinessSwitcher';
 import { POSView } from './components/POSView';
-import { ProductsView } from './components/ProductsView';
-import { SalesView } from './components/SalesView';
-import { MetricsView } from './components/MetricsView';
-import { SettingsView } from './components/SettingsView';
-import { CashDrawerView } from './components/CashDrawerView';
-import { MateriaPrimaView } from './components/MateriaPrimaView';
-import { LoadingScreen } from './components/LoadingScreen';
+import { LoadingScreen, ViewLoader } from './components/LoadingScreen';
+import { isPosBusy, subscribePosBusy } from './lib/posBusy';
+import { acceptAppUpdateAndReload } from './lib/appUpdate';
 import { translations as t } from './lib/translations';
 import { db } from './lib/indexeddb';
 import { useEventMode } from './hooks/useEventMode';
+
+const ProductsView = lazy(() =>
+  import('./components/ProductsView').then((module) => ({
+    default: module.ProductsView,
+  }))
+);
+const SalesView = lazy(() =>
+  import('./components/SalesView').then((module) => ({
+    default: module.SalesView,
+  }))
+);
+const MetricsView = lazy(() =>
+  import('./components/MetricsView').then((module) => ({
+    default: module.MetricsView,
+  }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((module) => ({
+    default: module.SettingsView,
+  }))
+);
+const CashDrawerView = lazy(() =>
+  import('./components/CashDrawerView').then((module) => ({
+    default: module.CashDrawerView,
+  }))
+);
+const MateriaPrimaView = lazy(() =>
+  import('./components/MateriaPrimaView').then((module) => ({
+    default: module.MateriaPrimaView,
+  }))
+);
+
+function SidebarClock() {
+  const [currentTime, setCurrentTime] = useState('');
+
+  useEffect(() => {
+    const updateTime = () => {
+      const now = new Date();
+      const hours = String(now.getHours()).padStart(2, '0');
+      const minutes = String(now.getMinutes()).padStart(2, '0');
+      setCurrentTime(`${hours}:${minutes}`);
+    };
+    updateTime();
+    const msUntilNextMinute = 60000 - (Date.now() % 60000);
+    let interval: ReturnType<typeof setInterval> | undefined;
+    const timeout = setTimeout(() => {
+      updateTime();
+      interval = setInterval(updateTime, 60000);
+    }, msUntilNextMinute);
+    return () => {
+      clearTimeout(timeout);
+      if (interval) clearInterval(interval);
+    };
+  }, []);
+
+  return <>{currentTime}</>;
+}
 
 type View =
   | 'pos'
@@ -41,8 +94,8 @@ type View =
 function AppContent() {
   const [currentView, setCurrentView] = useState<View>('pos');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
-  const [currentTime, setCurrentTime] = useState('');
   const [needsRefresh, setNeedsRefresh] = useState(false);
+  const [posMounted, setPosMounted] = useState(true);
   const { eventMode } = useEventMode();
   const { loading: logoLoading } = useLogo();
   const { theme, toggleTheme, isLoading: themeLoading } = useTheme();
@@ -63,18 +116,20 @@ function AppContent() {
     };
 
     checkDatabase();
+  }, []);
 
-    const updateTime = () => {
-      const now = new Date();
-      const hours = String(now.getHours()).padStart(2, '0');
-      const minutes = String(now.getMinutes()).padStart(2, '0');
-      setCurrentTime(`${hours}:${minutes}`);
-    };
+  useEffect(() => {
+    if (currentView === 'pos') setPosMounted(true);
+  }, [currentView]);
 
-    updateTime();
-    const interval = setInterval(updateTime, 1000);
-
-    return () => clearInterval(interval);
+  useEffect(() => {
+    return subscribePosBusy(() => {
+      const pending = (window as Window & { __ssbPendingReload?: boolean })
+        .__ssbPendingReload;
+      if (pending && !isPosBusy()) {
+        acceptAppUpdateAndReload();
+      }
+    });
   }, []);
 
   if (logoLoading || themeLoading) {
@@ -91,10 +146,8 @@ function AppContent() {
     { id: 'settings' as View, label: t.nav.settings, icon: Settings },
   ];
 
-  const renderView = () => {
+  const renderOtherView = () => {
     switch (currentView) {
-      case 'pos':
-        return <POSView />;
       case 'products':
         return <ProductsView />;
       case 'materiaprima':
@@ -108,7 +161,7 @@ function AppContent() {
       case 'settings':
         return <SettingsView />;
       default:
-        return <POSView />;
+        return null;
     }
   };
 
@@ -166,7 +219,7 @@ function AppContent() {
             } font-mono font-bold`}
             style={{ color: 'var(--color-text)' }}
           >
-            {currentTime}
+            <SidebarClock />
           </div>
         </div>
 
@@ -267,7 +320,17 @@ function AppContent() {
       </nav>
 
       <main className='flex-1 min-h-0 overflow-y-auto scrollbar-hide'>
-        {renderView()}
+        {posMounted && (
+          <div
+            className={currentView === 'pos' ? 'h-full' : 'hidden'}
+            aria-hidden={currentView !== 'pos'}
+          >
+            <POSView visible={currentView === 'pos'} />
+          </div>
+        )}
+        {currentView !== 'pos' && (
+          <Suspense fallback={<ViewLoader />}>{renderOtherView()}</Suspense>
+        )}
       </main>
     </div>
   );

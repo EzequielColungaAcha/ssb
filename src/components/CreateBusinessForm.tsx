@@ -1,5 +1,6 @@
 import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { createBusiness, suggestAcronym } from '../lib/businessRegistry';
+import { compressLogoFile } from '../lib/logoImage';
 
 export function CreateBusinessForm({
   onBack,
@@ -26,14 +27,15 @@ export function CreateBusinessForm({
     if (!acronymTouched) setAcronym(suggestAcronym(value));
   };
 
-  const handleLogo = (event: ChangeEvent<HTMLInputElement>) => {
+  const handleLogo = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') setLogoImage(reader.result);
-    };
-    reader.readAsDataURL(file);
+    try {
+      setLogoImage(await compressLogoFile(file));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo leer la imagen');
+    }
   };
 
   const handleSubmit = async (event: FormEvent) => {

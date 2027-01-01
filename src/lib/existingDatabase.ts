@@ -209,7 +209,7 @@ export function openExistingDatabase(
 export function openExistingDatabaseAtVersion(
   name: string,
   version: number,
-  upgrade: (database: IDBDatabase) => void
+  upgrade: (database: IDBDatabase, transaction: IDBTransaction) => void
 ): Promise<IDBDatabase> {
   if (hasUnresolvedBlockedOpen(name)) {
     return Promise.reject(new Error(blockedDatabaseOpenMessage(name)));
@@ -233,7 +233,11 @@ export function openExistingDatabaseAtVersion(
         request.transaction?.abort();
         return;
       }
-      upgrade(request.result);
+      if (!request.transaction) {
+        request.transaction?.abort();
+        return;
+      }
+      upgrade(request.result, request.transaction);
     };
     request.onblocked = () => {
       if (settled) return;
@@ -269,7 +273,7 @@ export function openExistingDatabaseAtVersion(
 export async function openRegisteredBusinessDatabase(
   name: string,
   version: number,
-  upgrade: (database: IDBDatabase) => void
+  upgrade: (database: IDBDatabase, transaction: IDBTransaction) => void
 ): Promise<IDBDatabase> {
   const existing = await openExistingDatabase(name);
   if (!existing) {
@@ -289,7 +293,7 @@ export async function openRegisteredBusinessDatabase(
 export function createBusinessDatabase(
   name: string,
   version: number,
-  upgrade: (database: IDBDatabase) => void
+  upgrade: (database: IDBDatabase, transaction: IDBTransaction) => void
 ): Promise<IDBDatabase> {
   if (hasUnresolvedBlockedOpen(name)) {
     return Promise.reject(new Error(blockedDatabaseOpenMessage(name)));
@@ -313,7 +317,11 @@ export function createBusinessDatabase(
         return;
       }
       created = true;
-      upgrade(request.result);
+      if (!request.transaction) {
+        request.transaction?.abort();
+        return;
+      }
+      upgrade(request.result, request.transaction);
     };
     request.onblocked = () => {
       if (settled) return;

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Calendar,
   Package,
@@ -17,7 +17,10 @@ import {
   DollarSign,
 } from 'lucide-react';
 import { useSales } from '../hooks/useSales';
-import { db, Sale, SaleItem, AppSettings, Product, KDSOrder, resolveKdsMode } from '../lib/indexeddb';
+import { useCashDrawer } from '../hooks/useCashDrawer';
+import { settleUnpaidSale } from '../lib/saleCheckout';
+import { resendSaleToKds } from '../lib/kdsResend';
+import { db, Sale, SaleItem } from '../lib/indexeddb';
 import { formatPrice, formatNumber } from '../lib/utils';
 import { useTheme } from '../contexts/ThemeContext';
 import { toast } from 'sonner';
@@ -38,13 +41,17 @@ const PAYMENT_LABELS: Record<string, string> = {
 };
 
 // Bill denominations for Argentina
-const BILL_DENOMINATIONS = [20000, 10000, 5000, 2000, 1000, 500, 200, 100];
+const BILL_DENOMINATIONS = [20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50, 20, 10];
 
 export function SalesView() {
   const { theme } = useTheme();
-  const { sales, getSaleItems, loading, updateSale, refresh } = useSales();
+  const { sales, getSaleItems, loading, refresh } = useSales();
+  const { calculateOptimalChange, refresh: refreshCashDrawer } = useCashDrawer();
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [saleItems, setSaleItems] = useState<SaleItem[]>([]);
+  const [sendingKds, setSendingKds] = useState(false);
+  const [page, setPage] = useState(0);
+  const pageSize = 30;
 
   // Filter state
   const [showFilters, setShowFilters] = useState(false);
@@ -103,6 +110,10 @@ export function SalesView() {
     });
   }, [sales, dateFrom, dateTo, paymentMethodFilters, orderTypeFilter, paymentStatusFilter]);
 
+  useEffect(() => {
+    setPage(0);
+  }, [dateFrom, dateTo, paymentMethodFilters, orderTypeFilter, paymentStatusFilter]);
+
   // Toggle payment method filter
   const togglePaymentMethodFilter = (method: PaymentMethodFilter) => {
     setPaymentMethodFilters((prev) => {
@@ -131,10 +142,13 @@ export function SalesView() {
   const loadSaleItems = useCallback(
     async (saleId: string) => {
       const items = await getSaleItems(saleId);
-      setSaleItems(items);
+      setSaleItems((current) =>
+        selectedSaleIdRef.current === saleId ? items : current
+      );
     },
     [getSaleItems]
   );
+  const selectedSaleIdRef = useRef<string | null>(null);
 
   const formatDate = (dateString: string) => {
     const date = new Date(dateString);
@@ -149,6 +163,7 @@ export function SalesView() {
   };
 
   useEffect(() => {
+    selectedSaleIdRef.current = selectedSale?.id ?? null;
     if (selectedSale) {
       loadSaleItems(selectedSale.id);
       // Reset mark as paid state when selecting a new sale
@@ -166,23 +181,9 @@ export function SalesView() {
 
   // Calculate change breakdown
   const markChangeBreakdown = useMemo(() => {
-    if (markChange <= 0) return null;
-
-    let remaining = markChange;
-    const breakdown: { bill_value: number; quantity: number }[] = [];
-
-    for (const denom of BILL_DENOMINATIONS) {
-      if (remaining >= denom) {
-        const count = Math.floor(remaining / denom);
-        breakdown.push({ bill_value: denom, quantity: count });
-        remaining = remaining % denom;
-      }
-    }
-
-    // If there's remaining change we can't give with bills, return null
-    if (remaining > 0) return null;
-    return breakdown;
-  }, [markChange]);
+    if (markChange <= 0) return markChange === 0 ? [] : null;
+    return calculateOptimalChange(markChange);
+  }, [markChange, calculateOptimalChange]);
 
   const addMarkCash = (amount: number) => {
     setMarkCashReceived((prev) => prev + amount);
@@ -214,39 +215,26 @@ export function SalesView() {
     if (!selectedSale || !canMarkAsPaid()) return;
 
     try {
-      const updates: Partial<Sale> = {
-        payment_method: markPaymentMethod,
-      };
-
-      if (markPaymentMethod === 'cash') {
-        updates.cash_received = markCashReceived;
-        updates.change_given = markChange;
-        if (markChangeBreakdown) {
-          const billsChange: Record<string, number> = {};
-          markChangeBreakdown.forEach((b) => {
-            billsChange[b.bill_value.toString()] = b.quantity;
-          });
-          updates.bills_change = billsChange;
-        }
-        // Track bills received
-        const billsReceived: Record<string, number> = {};
-        markBillHistory.forEach((bill) => {
-          billsReceived[bill.toString()] =
-            (billsReceived[bill.toString()] || 0) + 1;
-        });
-        updates.bills_received = billsReceived;
-      }
-
-      await updateSale(selectedSale.id, updates);
-      // Refresh the selected sale
-      const updatedSales = sales.map((s) =>
-        s.id === selectedSale.id ? { ...s, ...updates } : s
-      );
-      const updatedSale = updatedSales.find((s) => s.id === selectedSale.id);
-      if (updatedSale) {
-        setSelectedSale(updatedSale as Sale);
-      }
+      const billsChange =
+        markPaymentMethod === 'cash' && markChangeBreakdown
+          ? Object.fromEntries(
+              markChangeBreakdown.map((bill) => [bill.bill_value, bill.quantity])
+            )
+          : undefined;
+      const updatedSale = await settleUnpaidSale({
+        saleId: selectedSale.id,
+        paymentMethod: markPaymentMethod,
+        cashReceived: markPaymentMethod === 'cash' ? markCashReceived : undefined,
+        billHistory: markPaymentMethod === 'cash' ? markBillHistory : undefined,
+        changeBreakdown:
+          markPaymentMethod === 'cash'
+            ? markChangeBreakdown || undefined
+            : undefined,
+        billsChange,
+      });
+      setSelectedSale(updatedSale);
       await refresh();
+      await refreshCashDrawer();
 
       // Reset state
       setMarkCashReceived(0);
@@ -265,99 +253,23 @@ export function SalesView() {
       toast.error('No hay venta seleccionada o la venta no tiene artículos');
       return;
     }
+    if (sendingKds) return;
 
+    setSendingKds(true);
     try {
-      // Load KDS settings
-      await db.init();
-      const settings = await db.get<AppSettings>('app_settings', 'default');
-      const mode = resolveKdsMode(settings);
-
-      if (mode === 'off') {
-        toast.error('KDS no está habilitado');
+      const result = await resendSaleToKds(selectedSale, saleItems);
+      const refreshed = await db.get<Sale>('sales', selectedSale.id);
+      if (refreshed) setSelectedSale(refreshed);
+      if (!result.ok) {
+        toast.error(result.message);
         return;
       }
-
-      if (mode === 'server' && !settings?.kds_url) {
-        toast.error('No hay URL de servidor KDS configurada');
-        return;
-      }
-
-      // Fetch product categories for items
-      const itemsWithCategory = await Promise.all(
-        saleItems.map(async (item) => {
-          let category = 'otros';
-          try {
-            const product = await db.get<Product>('products', item.product_id);
-            if (product?.category) {
-              category = product.category;
-            }
-          } catch (error) {
-            console.warn(`Could not fetch category for product ${item.product_id}:`, error);
-          }
-
-          return {
-            product_name: item.product_name,
-            quantity: item.quantity,
-            product_price: item.product_price,
-            removed_ingredients: item.removed_ingredients || [],
-            combo_name: item.combo_name || null,
-            category: category,
-            variable_ingredients: item.variable_ingredients
-              ? item.variable_ingredients.map((v) => ({
-                  name: v.name,
-                  quantity: v.quantity,
-                }))
-              : null,
-          };
-        })
-      );
-
-      const orderData = {
-        sale_number: selectedSale.sale_number,
-        items: itemsWithCategory,
-        total: selectedSale.total_amount,
-        payment_method: selectedSale.payment_method,
-        scheduled_time: selectedSale.scheduled_time || null,
-        customer_name: selectedSale.customer_name || null,
-        order_type: selectedSale.order_type || null,
-        delivery_address:
-          selectedSale.order_type === 'delivery'
-            ? selectedSale.delivery_address || null
-            : null,
-        created_at: new Date().toISOString(),
-      };
-
-      if (mode === 'local') {
-        const localOrder: KDSOrder = {
-          id: crypto.randomUUID(),
-          ...orderData,
-          status: 'pending',
-        } as KDSOrder;
-        await db.put('kds_orders', localOrder);
-        toast.success(`Venta #${selectedSale.sale_number} enviada a KDS correctamente`);
-        return;
-      }
-
-      // Server mode
-      const response = await fetch(`${settings!.kds_url}/api/orders`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(orderData),
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error('Failed to send order to KDS:', response.statusText, errorText);
-        toast.error(`Error al enviar a KDS: ${response.statusText}`);
-        return;
-      }
-
-      toast.success(`Venta #${selectedSale.sale_number} enviada a KDS correctamente`);
+      toast.success(result.message);
     } catch (error) {
       console.error('Error sending sale to KDS:', error);
       toast.error('Error al enviar la venta a KDS');
+    } finally {
+      setSendingKds(false);
     }
   };
 
@@ -584,7 +496,9 @@ export function SalesView() {
                 {hasActiveFilters ? 'No hay ventas que coincidan con los filtros' : 'Aún no hay ventas'}
               </div>
             ) : (
-              filteredSales.map((sale) => (
+              filteredSales
+                .slice(page * pageSize, page * pageSize + pageSize)
+                .map((sale) => (
                 <div
                   key={sale.id}
                   onClick={() => setSelectedSale(sale)}
@@ -680,6 +594,42 @@ export function SalesView() {
                   </div>
                 </div>
               ))
+            )}
+            {filteredSales.length > pageSize && (
+              <div className='flex items-center justify-between pt-3'>
+                <button
+                  onClick={() => setPage((current) => Math.max(0, current - 1))}
+                  disabled={page === 0}
+                  className='px-3 py-2 rounded-lg disabled:opacity-40'
+                  style={{
+                    backgroundColor: 'var(--color-background-accent)',
+                    color: 'var(--color-text)',
+                  }}
+                >
+                  Anterior
+                </button>
+                <span className='text-sm' style={{ color: 'var(--color-text)' }}>
+                  {page + 1} / {Math.ceil(filteredSales.length / pageSize)}
+                </span>
+                <button
+                  onClick={() =>
+                    setPage((current) =>
+                      Math.min(
+                        Math.ceil(filteredSales.length / pageSize) - 1,
+                        current + 1
+                      )
+                    )
+                  }
+                  disabled={(page + 1) * pageSize >= filteredSales.length}
+                  className='px-3 py-2 rounded-lg disabled:opacity-40'
+                  style={{
+                    backgroundColor: 'var(--color-background-accent)',
+                    color: 'var(--color-text)',
+                  }}
+                >
+                  Siguiente
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -1094,7 +1044,7 @@ export function SalesView() {
               <div className='mt-6'>
                 <button
                   onClick={sendSaleToKDS}
-                  disabled={!selectedSale || saleItems.length === 0}
+                  disabled={!selectedSale || saleItems.length === 0 || sendingKds}
                   className='w-full py-3 rounded-lg font-bold disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition-all'
                   style={{
                     backgroundColor: 'var(--color-primary)',

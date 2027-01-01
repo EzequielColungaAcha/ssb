@@ -56,7 +56,11 @@ function inRange(date: Date, range: DateRange | null) {
   return time >= range.start.getTime() && time <= range.end.getTime();
 }
 
-function bucketOf(date: Date, hourly: boolean): { key: string; label: string } {
+function bucketOf(
+  date: Date,
+  hourly: boolean,
+  includeYear: boolean
+): { key: string; label: string } {
   if (hourly) {
     return {
       key: `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}-${date.getHours()}`,
@@ -64,9 +68,13 @@ function bucketOf(date: Date, hourly: boolean): { key: string; label: string } {
     };
   }
   const businessDate = businessDayDate(date);
+  const day = String(businessDate.getDate()).padStart(2, '0');
+  const month = String(businessDate.getMonth() + 1).padStart(2, '0');
   return {
     key: `${businessDate.getFullYear()}-${businessDate.getMonth()}-${businessDate.getDate()}`,
-    label: `${String(businessDate.getDate()).padStart(2, '0')}/${String(businessDate.getMonth() + 1).padStart(2, '0')}`,
+    label: includeYear
+      ? `${day}/${month}/${businessDate.getFullYear()}`
+      : `${day}/${month}`,
   };
 }
 
@@ -126,9 +134,13 @@ export function ProductDossier({
   const dossier = useMemo(() => {
     if (!product) return null;
     const hourly = isSingleDayRange(range);
-    const saleById = new Map(sales.map((sale) => [sale.id, sale]));
-    const periodSales = sales.filter((sale) =>
+    const paidSales = sales.filter((sale) => sale.payment_method !== 'unpaid');
+    const saleById = new Map(paidSales.map((sale) => [sale.id, sale]));
+    const periodSales = paidSales.filter((sale) =>
       inRange(new Date(sale.completed_at), range)
+    );
+    const includeYear = Boolean(
+      range && range.start.getFullYear() !== range.end.getFullYear()
     );
     const items = saleItems.filter((item) => {
       if (item.product_id !== product.id) return false;
@@ -146,7 +158,7 @@ export function ProductDossier({
       const sale = saleById.get(item.sale_id);
       if (!sale) continue;
       const date = new Date(sale.completed_at);
-      const bucket = bucketOf(date, hourly);
+      const bucket = bucketOf(date, hourly, includeYear);
       const current = buckets.get(bucket.key) ?? {
         label: bucket.label,
         time: date.getTime(),

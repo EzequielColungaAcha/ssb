@@ -208,36 +208,48 @@ export function useMateriaPrima() {
     try {
       await db.init();
 
-      const existing = await db.getAllByIndex<ProductMateriaPrima>(
-        'product_materia_prima',
-        'product_id',
-        productId
-      );
-
-      for (const item of existing) {
-        await db.delete('product_materia_prima', item.id);
-      }
-
       const newLinks: ProductMateriaPrima[] = [];
-      for (const item of items) {
-        const newLink: ProductMateriaPrima = {
-          id: crypto.randomUUID(),
-          product_id: productId,
-          materia_prima_id: item.materia_prima_id,
-          quantity: item.quantity,
-          removable: item.removable,
-          created_at: new Date().toISOString(),
-          is_variable: item.is_variable,
-          min_quantity: item.min_quantity,
-          max_quantity: item.max_quantity,
-          default_quantity: item.default_quantity,
-          price_per_unit: item.price_per_unit,
-          linked_to: item.linked_to,
-          linked_multiplier: item.linked_multiplier,
-        };
-        await db.add('product_materia_prima', newLink);
-        newLinks.push(newLink);
-      }
+      await db.runReadWrite(['product_materia_prima'], async (tx) => {
+        const store = tx.objectStore('product_materia_prima');
+        const existing = await new Promise<ProductMateriaPrima[]>(
+          (resolve, reject) => {
+            const request = store.index('product_id').getAll(productId);
+            request.onsuccess = () =>
+              resolve(request.result as ProductMateriaPrima[]);
+            request.onerror = () => reject(request.error);
+          }
+        );
+        for (const item of existing) {
+          await new Promise<void>((resolve, reject) => {
+            const request = store.delete(item.id);
+            request.onsuccess = () => resolve();
+            request.onerror = () => reject(request.error);
+          });
+        }
+        for (const item of items) {
+          const newLink: ProductMateriaPrima = {
+            id: crypto.randomUUID(),
+            product_id: productId,
+            materia_prima_id: item.materia_prima_id,
+            quantity: item.quantity,
+            removable: item.removable,
+            created_at: new Date().toISOString(),
+            is_variable: item.is_variable,
+            min_quantity: item.min_quantity,
+            max_quantity: item.max_quantity,
+            default_quantity: item.default_quantity,
+            price_per_unit: item.price_per_unit,
+            linked_to: item.linked_to,
+            linked_multiplier: item.linked_multiplier,
+          };
+          await new Promise<void>((resolve, reject) => {
+            const request = store.add(newLink);
+            request.onsuccess = () => resolve();
+            request.onerror = () => reject(request.error);
+          });
+          newLinks.push(newLink);
+        }
+      });
 
       // Update cache for this product
       setProductMPCache((prev) => {
@@ -368,6 +380,7 @@ export function useMateriaPrima() {
       }
     } catch (error) {
       console.error('Error recalculating affected products cost:', error);
+      throw error;
     }
   };
 

@@ -464,18 +464,16 @@ function deleteDatabase(name: string): Promise<void> {
     const finish = (error?: unknown) => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
       if (error) reject(error);
       else resolve();
     };
-    const timer = window.setTimeout(() => {
-      finish(new Error('No se pudo borrar la base del negocio'));
-    }, 2000);
     const request = indexedDB.deleteDatabase(name);
     request.onsuccess = () => finish();
     request.onerror = () => finish(request.error);
     request.onblocked = () => {
-      console.warn(`No se pudo borrar ${name} porque hay otra conexión abierta`);
+      finish(
+        new Error(`No se pudo borrar ${name} porque hay otra conexión abierta`)
+      );
     };
   });
 }

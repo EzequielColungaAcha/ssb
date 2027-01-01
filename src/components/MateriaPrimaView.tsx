@@ -3,6 +3,7 @@ import { Plus, Edit2, Trash2, Save, X, Beef } from 'lucide-react';
 import { toast } from 'sonner';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
 import { useEventMode } from '../hooks/useEventMode';
+import { adjustMateriaPrimaStock } from '../lib/saleCheckout';
 import { MateriaPrima } from '../lib/indexeddb';
 import { formatPrice, formatNumber } from '../lib/utils';
 import { ViewLoader } from './LoadingScreen';
@@ -15,6 +16,7 @@ export function MateriaPrimaView() {
     updateMateriaPrima,
     deleteMateriaPrima,
     loading,
+    refresh,
   } = useMateriaPrima();
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -117,7 +119,8 @@ export function MateriaPrimaView() {
 
   const handleQuickAdd = async (mp: MateriaPrima, amount: number) => {
     try {
-      await updateMateriaPrima(mp.id, { stock: mp.stock + amount } as Partial<MateriaPrima>);
+      await adjustMateriaPrimaStock(mp.id, amount);
+      await refresh();
       const label = mp.unit === 'kg' ? `${amount}kg` : `${amount} un.`;
       toast.success(`+${label} agregado a ${mp.name}`);
     } catch {

@@ -13,8 +13,8 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useCashDrawer } from '../hooks/useCashDrawer';
-import { useSales } from '../hooks/useSales';
-import { CashMovement, Sale, SaleItem } from '../lib/indexeddb';
+import { adjustBillQuantity } from '../lib/saleCheckout';
+import { CashMovement, Sale, SaleItem, db } from '../lib/indexeddb';
 import { translations as t } from '../lib/translations';
 import { formatPrice, formatNumber } from '../lib/utils';
 import { ViewLoader } from './LoadingScreen';
@@ -102,9 +102,17 @@ export function CashDrawerView() {
     getCashMovements,
     resetCashDrawer,
     loading,
+    refresh,
   } = useCashDrawer();
   const { theme, themeConfig } = useTheme();
-  const { getSaleById, getSaleItems } = useSales();
+  const getSaleById = async (saleId: string): Promise<Sale | null> => {
+    await db.init();
+    return (await db.get<Sale>('sales', saleId)) ?? null;
+  };
+  const getSaleItems = async (saleId: string): Promise<SaleItem[]> => {
+    await db.init();
+    return db.getAllByIndex<SaleItem>('sale_items', 'sale_id', saleId);
+  };
 
   const { complementaryColor, complementaryTextColor } = useMemo(() => {
     const primaryColor = themeConfig[theme].primary;
@@ -140,8 +148,9 @@ export function CashDrawerView() {
     const uniqueSaleIds = [...new Set(saleIds)];
 
     const numbersMap: Record<string, string> = {};
+    await db.init();
     for (const saleId of uniqueSaleIds) {
-      const sale = await getSaleById(saleId);
+      const sale = await db.get<Sale>('sales', saleId);
       if (sale) {
         numbersMap[saleId] = sale.sale_number;
       }
@@ -149,7 +158,6 @@ export function CashDrawerView() {
     setSaleNumbers(numbersMap);
 
     setLoadingMovements(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [getCashMovements]);
 
   useEffect(() => {
@@ -180,10 +188,15 @@ export function CashDrawerView() {
   };
 
   const handleQuickAdjust = async (billValue: number, change: number) => {
-    const bill = bills.find((b) => b.denomination === billValue);
-    if (bill) {
-      const newQty = Math.max(0, bill.quantity + change);
-      await handleUpdateQuantity(billValue, newQty);
+    try {
+      await adjustBillQuantity(billValue, change);
+      await refresh();
+      if (showMovements) {
+        loadMovements();
+      }
+    } catch (error) {
+      toast.error(t.cashDrawer.errorUpdating);
+      console.error(error);
     }
   };
 

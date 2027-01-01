@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { db, Sale, SaleItem, Product } from '../lib/indexeddb';
+import { db, Sale, SaleItem } from '../lib/indexeddb';
 
 export function useSales() {
   const [sales, setSales] = useState<Sale[]>([]);
@@ -12,12 +12,8 @@ export function useSales() {
   const loadSales = async () => {
     try {
       await db.init();
-      const data = await db.getAll<Sale>('sales');
-      const sorted = data.sort(
-        (a, b) =>
-          new Date(b.completed_at).getTime() -
-          new Date(a.completed_at).getTime()
-      );
+      const data = await db.getAllByIndex<Sale>('sales', 'completed_at');
+      const sorted = data.reverse();
       setSales(sorted);
     } catch (error) {
       console.error('Error loading sales:', error);
@@ -124,18 +120,6 @@ export function useSales() {
 
       for (const saleItem of saleItems) {
         await db.add('sale_items', saleItem);
-      }
-
-      for (const item of items) {
-        const product = await db.get<Product>('products', item.product_id);
-        if (product && !product.uses_materia_prima) {
-          const updatedProduct = {
-            ...product,
-            stock: Math.max(0, product.stock - item.quantity),
-            updated_at: now,
-          };
-          await db.put('products', updatedProduct);
-        }
       }
 
       await loadSales();

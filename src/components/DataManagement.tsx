@@ -51,6 +51,7 @@ export function DataManagement() {
       console.error(err);
     } finally {
       setImporting(false);
+      event.target.value = '';
     }
   };
 
