@@ -101,7 +101,7 @@ describe('calculated fixed combo price', () => {
         { price_type: 'fixed', fixed_price: 0 },
         selections
       ),
-      true
+      false
     );
     assert.equal(
       calculatedFixedComboPriceIsSellable(

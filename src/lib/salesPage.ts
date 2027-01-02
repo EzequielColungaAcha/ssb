@@ -25,7 +25,11 @@ function saleMatches(sale: Sale, filters: SalesPageFilters): boolean {
     const toDate = new Date(year, month - 1, day + 1, 0, 0, 0, 0);
     if (new Date(sale.completed_at) >= toDate) return false;
   }
-  if (filters.paymentMethods && filters.paymentMethods.length > 0) {
+  if (
+    filters.paymentStatus !== 'unpaid' &&
+    filters.paymentMethods &&
+    filters.paymentMethods.length > 0
+  ) {
     if (!filters.paymentMethods.includes(sale.payment_method)) return false;
   }
   if (filters.orderType && filters.orderType !== 'all') {
@@ -61,7 +65,37 @@ export async function querySalesPage(input: {
   let matched = 0;
   let total = 0;
 
-  await db.iterateIndexReverse<Sale>('sales', 'completed_at', (sale) => {
+  const range =
+    filters.dateFrom || filters.dateTo
+      ? IDBKeyRange.bound(
+          filters.dateFrom
+            ? new Date(
+                Number(filters.dateFrom.slice(0, 4)),
+                Number(filters.dateFrom.slice(5, 7)) - 1,
+                Number(filters.dateFrom.slice(8, 10)),
+                0,
+                0,
+                0,
+                0
+              ).toISOString()
+            : '',
+          filters.dateTo
+            ? new Date(
+                Number(filters.dateTo.slice(0, 4)),
+                Number(filters.dateTo.slice(5, 7)) - 1,
+                Number(filters.dateTo.slice(8, 10)) + 1,
+                0,
+                0,
+                0,
+                0
+              ).toISOString()
+            : '\uffff',
+          !filters.dateFrom,
+          Boolean(filters.dateTo)
+        )
+      : null;
+
+  const visit = (sale: Sale) => {
     total += 1;
     if (!saleMatches(sale, filters)) return;
     if (matched >= offset && rows.length < input.pageSize) {
@@ -71,7 +105,17 @@ export async function querySalesPage(input: {
     if (!hasFilters(filters) && rows.length >= input.pageSize && matched > offset) {
       return false;
     }
-  });
+  };
+
+  if (range) {
+    const ranged = await db.getAllByIndexRange<Sale>('sales', 'completed_at', range);
+    for (let index = ranged.length - 1; index >= 0; index--) {
+      if (visit(ranged[index]) === false) break;
+    }
+    total = await db.count('sales');
+  } else {
+    await db.iterateIndexReverse<Sale>('sales', 'completed_at', visit);
+  }
 
   if (!hasFilters(filters)) {
     total = await db.count('sales');

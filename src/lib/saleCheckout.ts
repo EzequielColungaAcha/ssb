@@ -24,6 +24,7 @@ import {
 } from './saleStock';
 import {
   amountToMinor,
+  cashDueMinor,
   minorToPesosNumber,
   sumHistoryMinors,
 } from './money';
@@ -73,7 +74,7 @@ export interface CheckoutInput {
   orderType?: 'pickup' | 'delivery';
   deliveryAddress?: string;
   deliveryCharge?: number;
-  eventMode: boolean;
+  eventMode?: boolean;
 }
 
 const CHECKOUT_STORES = [
@@ -240,11 +241,16 @@ async function ensureDrawerRows(tx: IDBTransaction): Promise<CashDrawer[]> {
 
 export function assertCashReconciles(input: {
   totalAmount: number;
+  cashDue?: number;
   cashReceived?: number;
   billHistory?: number[];
   changeBreakdown?: Array<{ bill_value: number; quantity: number }>;
-}): { receivedMinor: number; givenMinor: number; changeGiven: number } {
-  const totalMinor = amountToMinor(input.totalAmount);
+}): { receivedMinor: number; givenMinor: number; changeGiven: number; cashDue: number } {
+  const totalMinor = cashDueMinor(
+    input.cashDue !== undefined
+      ? amountToMinor(input.cashDue)
+      : amountToMinor(input.totalAmount)
+  );
   const history = input.billHistory || [];
   if (history.length === 0) {
     throw new Error('Faltan los billetes del efectivo recibido');
@@ -274,7 +280,16 @@ export function assertCashReconciles(input: {
     receivedMinor,
     givenMinor,
     changeGiven: minorToPesosNumber(receivedMinor - totalMinor),
+    cashDue: minorToPesosNumber(totalMinor),
   };
+}
+
+function deductionDemand(
+  eventMode: boolean,
+  demand: { products: Map<string, number>; materiaPrima: Map<string, number> }
+) {
+  if (!eventMode) return demand;
+  return { products: demand.products, materiaPrima: new Map<string, number>() };
 }
 
 let drawerWriteFault: (() => void) | null = null;
@@ -406,20 +421,30 @@ export async function checkoutSale(input: CheckoutInput): Promise<Sale> {
       tx,
       input.items.map((item) => item.product_id)
     );
+    const settingsForMode = (await idbRequest(
+      tx.objectStore('app_settings').get('default')
+    )) as AppSettings | undefined;
+    const eventMode = settingsForMode?.event_mode === true;
     const demand = buildStockDemand(
       linesFromItems(input.items),
       snapshot,
-      input.eventMode
+      false
     );
     assertStockAvailable(demand, snapshot);
+    const deducted = deductionDemand(eventMode, demand);
 
     const now = new Date().toISOString();
     const saleNumber = await nextSaleNumber(tx);
     const totalAmount = saleTotal(input.items, input.deliveryCharge);
+    const cashDue =
+      input.paymentMethod === 'cash'
+        ? minorToPesosNumber(cashDueMinor(amountToMinor(totalAmount)))
+        : undefined;
     const cashSettlement =
       input.paymentMethod === 'cash'
         ? assertCashReconciles({
             totalAmount,
+            cashDue,
             cashReceived: input.cashReceived,
             billHistory: input.billHistory,
             changeBreakdown: input.changeBreakdown,
@@ -429,6 +454,7 @@ export async function checkoutSale(input: CheckoutInput): Promise<Sale> {
       id: crypto.randomUUID(),
       sale_number: saleNumber,
       total_amount: totalAmount,
+      cash_due: cashDue,
       payment_method: input.paymentMethod,
       cash_received: input.cashReceived,
       change_given: cashSettlement ? cashSettlement.changeGiven : undefined,
@@ -439,12 +465,12 @@ export async function checkoutSale(input: CheckoutInput): Promise<Sale> {
       delivery_address: input.deliveryAddress,
       delivery_charge: input.deliveryCharge,
       checkout_id: input.checkoutId,
-      stock_deductions: deductionsFromDemand(input.eventMode, demand),
+      stock_deductions: deductionsFromDemand(eventMode, deducted),
       completed_at: now,
       created_at: now,
     };
 
-    await applyDemand(tx, snapshot, demand.products, demand.materiaPrima, -1);
+    await applyDemand(tx, snapshot, deducted.products, deducted.materiaPrima, -1);
 
     const settings = (await idbRequest(
       tx.objectStore('app_settings').get('default')
@@ -531,10 +557,15 @@ export async function settleUnpaidSale(input: {
       }
 
       const now = new Date().toISOString();
+      const cashDue =
+        input.paymentMethod === 'cash'
+          ? minorToPesosNumber(cashDueMinor(amountToMinor(sale.total_amount)))
+          : undefined;
       const cashSettlement =
         input.paymentMethod === 'cash'
           ? assertCashReconciles({
               totalAmount: sale.total_amount,
+              cashDue,
               cashReceived: input.cashReceived,
               billHistory: input.billHistory,
               changeBreakdown: input.changeBreakdown,
@@ -543,6 +574,7 @@ export async function settleUnpaidSale(input: {
       const updated: Sale = {
         ...sale,
         payment_method: input.paymentMethod,
+        cash_due: cashDue,
         cash_received: input.cashReceived,
         change_given: cashSettlement ? cashSettlement.changeGiven : undefined,
         bills_change: changeBreakdownRecord(input.changeBreakdown),
@@ -729,19 +761,39 @@ export async function updateSaleMeta(input: {
   deliveryAddress?: string | null;
   kdsOrder?: KDSOrder;
   writeLocalKds?: boolean;
+  rereadLocalKds?: boolean;
+  preserveKdsSync?: boolean;
 }): Promise<Sale> {
   return db.runReadWrite(['sales', 'kds_orders'], async (tx) => {
     const sale = (await idbRequest(
       tx.objectStore('sales').get(input.saleId)
     )) as Sale | undefined;
     if (!sale) throw new Error('Venta no encontrada');
+    const nextOrderType = input.orderType || sale.order_type;
+    const nextAddress =
+      input.deliveryAddress === undefined
+        ? sale.delivery_address
+        : input.deliveryAddress?.trim() || undefined;
+    if (nextOrderType === 'delivery' && !nextAddress?.trim()) {
+      throw new Error('La dirección de entrega es obligatoria');
+    }
     const updated: Sale = {
       ...sale,
-      scheduled_time: input.scheduledTime || undefined,
-      customer_name: input.customerName || undefined,
-      order_type: input.orderType || sale.order_type,
-      delivery_address: input.deliveryAddress || undefined,
-      kds_sync: input.kdsOrder ? 'pending' : sale.kds_sync,
+      scheduled_time:
+        input.scheduledTime === undefined
+          ? sale.scheduled_time
+          : input.scheduledTime || undefined,
+      customer_name:
+        input.customerName === undefined
+          ? sale.customer_name
+          : input.customerName || undefined,
+      order_type: nextOrderType,
+      delivery_address: nextAddress,
+      kds_sync: input.preserveKdsSync
+        ? sale.kds_sync
+        : input.kdsOrder
+          ? 'pending'
+          : sale.kds_sync,
       kds_order_id:
         usableKdsOrderId(input.kdsOrder?.id) || usableKdsOrderId(sale.kds_order_id),
     };
@@ -751,14 +803,49 @@ export async function updateSaleMeta(input: {
       input.writeLocalKds &&
       tx.objectStoreNames.contains('kds_orders')
     ) {
-      await idbRequest(tx.objectStore('kds_orders').put(input.kdsOrder));
+      let orderToWrite = input.kdsOrder;
+      if (input.rereadLocalKds) {
+        const stored = (await idbRequest(
+          tx.objectStore('kds_orders').get(input.kdsOrder.id)
+        )) as KDSOrder | undefined;
+        if (!stored) throw new Error('Pedido de cocina no encontrado');
+        orderToWrite = {
+          ...stored,
+          delivery_address: nextAddress,
+        };
+      }
+      await idbRequest(tx.objectStore('kds_orders').put(orderToWrite));
     }
     return updated;
   }).then((updated) => {
     if (input.writeLocalKds && input.kdsOrder) notifyLocalKdsChange();
-    if (updated.kds_sync === 'pending') notifyKdsQueueChange();
+    if (!input.preserveKdsSync && updated.kds_sync === 'pending') {
+      notifyKdsQueueChange();
+    }
     return updated;
   });
+}
+
+export async function markSaleDelivered(saleId: string): Promise<void> {
+  await db.runReadWrite(['sales'], async (tx) => {
+    const sale = (await idbRequest(
+      tx.objectStore('sales').get(saleId)
+    )) as Sale | undefined;
+    if (!sale || sale.delivered_at) return;
+    await idbRequest(
+      tx.objectStore('sales').put({
+        ...sale,
+        delivered_at: new Date().toISOString(),
+      })
+    );
+  });
+}
+
+export async function markSaleDeliveredByNumber(saleNumber: string): Promise<void> {
+  await db.init();
+  const sale = await db.getByIndex<Sale>('sales', 'sale_number', saleNumber);
+  if (!sale) return;
+  await markSaleDelivered(sale.id);
 }
 
 export async function markSaleKdsSync(
@@ -920,21 +1007,34 @@ export async function applySaleEdit(input: {
       const nextDemand = buildStockDemand(
         linesFromItems(input.items),
         snapshot,
-        sale.stock_deductions.event_mode
+        false
       );
       assertStockAvailable(nextDemand, snapshot);
+      const deducted = deductionDemand(
+        sale.stock_deductions.event_mode,
+        nextDemand
+      );
       await applyDemand(
         tx,
         snapshot,
-        nextDemand.products,
-        nextDemand.materiaPrima,
+        deducted.products,
+        deducted.materiaPrima,
         -1
       );
+
+      const nextOrderType = input.orderType || sale.order_type;
+      const nextAddress =
+        input.deliveryAddress === undefined
+          ? sale.delivery_address
+          : input.deliveryAddress || undefined;
+      if (nextOrderType === 'delivery' && !nextAddress?.trim()) {
+        throw new Error('La dirección de entrega es obligatoria');
+      }
 
       const nextTotal = saleTotal(input.items, sale.delivery_charge);
       if (
         sale.payment_method !== 'unpaid' &&
-        Math.abs(nextTotal - sale.total_amount) > 0.001
+        amountToMinor(nextTotal) !== amountToMinor(sale.total_amount)
       ) {
         throw new Error(
           'La venta ya está pagada y el total cambió. Cobrá la diferencia o registrá la devolución antes de guardar.'
@@ -980,19 +1080,26 @@ export async function applySaleEdit(input: {
       const updated: Sale = {
         ...sale,
         total_amount: nextTotal,
-        scheduled_time: input.scheduledTime || undefined,
-        customer_name: input.customerName || undefined,
-        order_type: input.orderType || sale.order_type,
-        delivery_address: input.deliveryAddress || undefined,
+        scheduled_time:
+          input.scheduledTime === undefined
+            ? sale.scheduled_time
+            : input.scheduledTime || undefined,
+        customer_name:
+          input.customerName === undefined
+            ? sale.customer_name
+            : input.customerName || undefined,
+        order_type: nextOrderType,
+        delivery_address: nextAddress,
         stock_deductions: deductionsFromDemand(
           sale.stock_deductions.event_mode,
-          nextDemand
+          deducted
         ),
         kds_sync: input.kdsOrder ? 'pending' : sale.kds_sync,
         kds_order_id:
           usableKdsOrderId(input.kdsOrder?.id) || usableKdsOrderId(sale.kds_order_id),
       };
       await idbRequest(tx.objectStore('sales').put(updated));
+      bumpCatalogEpoch();
 
       if (
         input.kdsOrder &&

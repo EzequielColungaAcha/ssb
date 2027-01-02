@@ -8,6 +8,7 @@ import {
 } from './indexeddb';
 import { assertProductNotInActiveCombo } from './productCatalog';
 import { bumpCatalogEpoch } from './catalogEpoch';
+import { roundCatalogPesos } from './money';
 
 export interface RecipeDraft {
   materia_prima_id: string;
@@ -22,11 +23,26 @@ export interface RecipeDraft {
   linked_multiplier?: number;
 }
 
+export interface StockEdit {
+  openedStock: number;
+  editedStock: number;
+  edited: boolean;
+}
+
+export function resolveSavedStock(
+  currentStock: number,
+  stockEdit: StockEdit
+): number {
+  if (!stockEdit.edited) return currentStock;
+  return currentStock + (stockEdit.editedStock - stockEdit.openedStock);
+}
+
 export async function saveProductWithRecipe(input: {
   product: Product;
   recipe: RecipeDraft[] | null;
   productionCost?: number;
   price?: number;
+  stockEdit?: StockEdit;
 }): Promise<void> {
   await db.init();
   const previous = await db.get<Product>('products', input.product.id);
@@ -35,18 +51,63 @@ export async function saveProductWithRecipe(input: {
     await assertProductNotInActiveCombo(input.product.id, 'desactivar');
   }
 
+  const price = roundCatalogPesos(input.price ?? input.product.price);
+  const productionCost = roundCatalogPesos(
+    input.productionCost ?? input.product.production_cost
+  );
+  if (!(price > 0)) throw new Error('El precio debe ser mayor a 0');
+  if (productionCost < 0) throw new Error('El costo no puede ser negativo');
+  if (
+    !input.product.uses_materia_prima &&
+    !input.stockEdit &&
+    input.product.stock < 0
+  ) {
+    throw new Error('El stock no puede ser negativo');
+  }
+  if (input.product.uses_materia_prima && input.recipe) {
+    for (const item of input.recipe) {
+      if (item.quantity < 0) throw new Error('La cantidad de receta no puede ser negativa');
+      if (!item.is_variable && !(item.quantity > 0)) {
+        throw new Error('La cantidad de receta debe ser mayor a 0');
+      }
+      if (item.is_variable) {
+        const min = item.min_quantity ?? 0;
+        const max = item.max_quantity ?? 0;
+        const fallback = item.default_quantity ?? 0;
+        if (!(min > 0) || !(max > 0) || !(fallback > 0) || min > fallback || fallback > max) {
+          throw new Error('El mínimo, el default y el máximo del ingrediente variable no son válidos');
+        }
+      }
+    }
+  }
+
   const now = new Date().toISOString();
   const product: Product = {
     ...input.product,
-    production_cost: input.productionCost ?? input.product.production_cost,
-    price: input.price ?? input.product.price,
+    production_cost: productionCost,
+    price,
     updated_at: now,
   };
 
   await db.runReadWrite(
     ['products', 'product_materia_prima', 'materia_prima'],
     async (tx) => {
-      await idbRequest(tx.objectStore('products').put(product));
+      const current = (await idbRequest(
+        tx.objectStore('products').get(product.id)
+      )) as Product | undefined;
+      let stock = product.stock;
+      if (!product.uses_materia_prima && current && input.stockEdit) {
+        stock = resolveSavedStock(current.stock, input.stockEdit);
+      }
+      if (!product.uses_materia_prima && stock < 0) {
+        throw new Error('El stock no puede ser negativo');
+      }
+      await idbRequest(
+        tx.objectStore('products').put({
+          ...product,
+          stock: product.uses_materia_prima ? 0 : stock,
+        })
+      );
 
       const linkStore = tx.objectStore('product_materia_prima');
       const existing = (await idbRequest(

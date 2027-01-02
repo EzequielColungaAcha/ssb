@@ -15,7 +15,11 @@ import { toast } from 'sonner';
 import { useCashDrawer } from '../hooks/useCashDrawer';
 import { adjustBillQuantity } from '../lib/saleCheckout';
 import { CashMovement, Sale, SaleItem, db } from '../lib/indexeddb';
-import { queryCashMovementsPage } from '../lib/cashMovementsPage';
+import {
+  CASH_MOVEMENTS_PAGE_SIZE,
+  queryCashMovementsPage,
+} from '../lib/cashMovementsPage';
+import { proratedSaleItemRevenue } from '../lib/comboGroups';
 import { translations as t } from '../lib/translations';
 import { formatPrice, formatNumber } from '../lib/utils';
 import { ViewLoader } from './LoadingScreen';
@@ -135,15 +139,22 @@ export function CashDrawerView() {
   const [filterBillDenomination, setFilterBillDenomination] =
     useState<string>('all');
   const [saleNumbers, setSaleNumbers] = useState<Record<string, string>>({});
+  const [movementPage, setMovementPage] = useState(1);
+  const [matchedMovementCount, setMatchedMovementCount] = useState(0);
 
   const loadMovements = useCallback(async () => {
     setLoadingMovements(true);
-    const page = await queryCashMovementsPage(100);
+    const page = await queryCashMovementsPage({
+      page: movementPage,
+      pageSize: CASH_MOVEMENTS_PAGE_SIZE,
+      movementType: filterMovementType,
+      billDenomination: filterBillDenomination,
+    });
     setMovements(page.movements);
     setSaleNumbers(page.saleNumbers);
-
+    setMatchedMovementCount(page.matchedCount);
     setLoadingMovements(false);
-  }, []);
+  }, [filterBillDenomination, filterMovementType, movementPage]);
 
   useEffect(() => {
     if (showMovements) {
@@ -225,28 +236,13 @@ export function CashDrawerView() {
     }
   };
 
-  const filteredMovements = movements.filter((movement) => {
-    if (
-      filterMovementType !== 'all' &&
-      movement.movement_type !== filterMovementType
-    ) {
-      return false;
-    }
-
-    if (filterBillDenomination !== 'all') {
-      const hasBillIn =
-        movement.bills_in &&
-        Object.keys(movement.bills_in).includes(filterBillDenomination);
-      const hasBillOut =
-        movement.bills_out &&
-        Object.keys(movement.bills_out).includes(filterBillDenomination);
-      if (!hasBillIn && !hasBillOut) {
-        return false;
-      }
-    }
-
-    return true;
-  });
+  const filteredMovements = movements;
+  const movementPageCount = Math.max(
+    1,
+    Math.ceil(matchedMovementCount / CASH_MOVEMENTS_PAGE_SIZE)
+  );
+  const movementFiltersActive =
+    filterMovementType !== 'all' || filterBillDenomination !== 'all';
 
   const handleResetCashDrawer = () => {
     const totalCash = getTotalCash();
@@ -535,7 +531,7 @@ export function CashDrawerView() {
               >
                 {t.cashDrawer.loading}
               </div>
-            ) : movements.length === 0 ? (
+            ) : matchedMovementCount === 0 && !movementFiltersActive ? (
               <div
                 className='text-center py-8'
                 style={{ color: 'var(--color-text)', opacity: 0.6 }}
@@ -555,7 +551,10 @@ export function CashDrawerView() {
                     </label>
                     <select
                       value={filterMovementType}
-                      onChange={(e) => setFilterMovementType(e.target.value)}
+                      onChange={(e) => {
+                        setFilterMovementType(e.target.value);
+                        setMovementPage(1);
+                      }}
                       className='w-full px-3 py-2 rounded-lg border'
                       style={{
                         backgroundColor: 'var(--color-background)',
@@ -580,9 +579,10 @@ export function CashDrawerView() {
                     </label>
                     <select
                       value={filterBillDenomination}
-                      onChange={(e) =>
-                        setFilterBillDenomination(e.target.value)
-                      }
+                      onChange={(e) => {
+                        setFilterBillDenomination(e.target.value);
+                        setMovementPage(1);
+                      }}
                       className='w-full px-3 py-2 rounded-lg border'
                       style={{
                         backgroundColor: 'var(--color-background)',
@@ -732,6 +732,41 @@ export function CashDrawerView() {
                     ))}
                   </div>
                 )}
+                {matchedMovementCount > 0 && (
+                  <div className='mt-4 flex items-center justify-between gap-3'>
+                    <button
+                      type='button'
+                      disabled={movementPage <= 1}
+                      onClick={() => setMovementPage((page) => Math.max(1, page - 1))}
+                      className='px-3 py-2 rounded-lg text-sm font-semibold disabled:opacity-50'
+                      style={{
+                        backgroundColor: 'var(--color-background-accent)',
+                        color: 'var(--color-text)',
+                      }}
+                    >
+                      Anterior
+                    </button>
+                    <span className='text-sm' style={{ color: 'var(--color-text)' }}>
+                      Página {movementPage} de {movementPageCount} · {matchedMovementCount}
+                    </span>
+                    <button
+                      type='button'
+                      disabled={movementPage >= movementPageCount}
+                      onClick={() =>
+                        setMovementPage((page) =>
+                          Math.min(movementPageCount, page + 1)
+                        )
+                      }
+                      className='px-3 py-2 rounded-lg text-sm font-semibold disabled:opacity-50'
+                      style={{
+                        backgroundColor: 'var(--color-background-accent)',
+                        color: 'var(--color-text)',
+                      }}
+                    >
+                      Siguiente
+                    </button>
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -844,7 +879,10 @@ export function CashDrawerView() {
                         className='font-bold'
                         style={{ color: 'var(--color-text)' }}
                       >
-                        {formatPrice(item.subtotal)}
+                        {formatPrice(
+                          proratedSaleItemRevenue(saleItems).get(item.id) ??
+                            item.subtotal
+                        )}
                       </div>
                     </div>
                   ))}

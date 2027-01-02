@@ -24,6 +24,7 @@ import {
   isSingleDayRange,
   resolveDateRange,
 } from '../lib/dateFilter';
+import { proratedSaleItemRevenue } from '../lib/comboGroups';
 import {
   alignSeries,
   historyStepPoints,
@@ -144,9 +145,23 @@ export function ProductDossier({
     const periodSales = paidSales.filter((sale) =>
       inRange(new Date(sale.completed_at), range)
     );
-    const includeYear = Boolean(
-      range && range.start.getFullYear() !== range.end.getFullYear()
+    const years = new Set(
+      periodSales.map((sale) => new Date(sale.completed_at).getFullYear())
     );
+    const includeYear =
+      years.size > 1 ||
+      Boolean(range && range.start.getFullYear() !== range.end.getFullYear());
+    const sharesBySale = new Map<string, Map<string, number>>();
+    for (const sale of periodSales) {
+      sharesBySale.set(
+        sale.id,
+        proratedSaleItemRevenue(saleItems.filter((item) => item.sale_id === sale.id))
+      );
+    }
+    const itemRevenue = (item: SaleItem) =>
+      sharesBySale.get(item.sale_id)?.get(item.id) ??
+      item.subtotal ??
+      item.product_price * item.quantity;
     const items = saleItems.filter((item) => {
       if (item.product_id !== product.id) return false;
       const sale = saleById.get(item.sale_id);
@@ -172,7 +187,7 @@ export function ProductDossier({
         margin: 0,
       };
       current.units += item.quantity;
-      current.revenue += item.subtotal ?? item.product_price * item.quantity;
+      current.revenue += itemRevenue(item);
       current.margin += (item.product_price - item.production_cost) * item.quantity;
       buckets.set(bucket.key, current);
 
@@ -195,10 +210,7 @@ export function ProductDossier({
         ? tickets.reduce((sum, sale) => sum + sale.total_amount, 0) / tickets.length
         : 0;
     const periodRevenue = periodSales.reduce((sum, sale) => sum + sale.total_amount, 0);
-    const productRevenue = items.reduce(
-      (sum, item) => sum + (item.subtotal ?? item.product_price * item.quantity),
-      0
-    );
+    const productRevenue = items.reduce((sum, item) => sum + itemRevenue(item), 0);
     const units = items.reduce((sum, item) => sum + item.quantity, 0);
     const margin = items.reduce(
       (sum, item) =>

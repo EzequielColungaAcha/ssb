@@ -164,9 +164,10 @@ describe('review 1 blocking fixes', () => {
 
   it('rejects a foreign write on the same tab during import and keeps the previous data after abort', async () => {
     const exported = await db.exportData();
+    assert.ok(exported);
     let foreign: Promise<unknown> | null = null;
     await assert.rejects(
-      db.importData(exported, {
+      db.importData(exported.parts.join(''), {
         confirmReplaceNewer: true,
         onProgress: (step) => {
           if (step.store !== 'sales' || foreign) return;

@@ -20,18 +20,22 @@ if ('serviceWorker' in navigator) {
 
     navigator.serviceWorker.register(swUrl).then(
       (registration) => {
-        console.log('ServiceWorker registered:', registration.scope);
         setInterval(() => registration.update(), 5 * 60 * 1000);
         announceClientReady();
       },
       (error) => {
-        console.log('ServiceWorker registration failed:', error);
+        console.error('ServiceWorker registration failed:', error);
       }
     );
   });
 
   let refreshing = false;
+  let hadController = Boolean(navigator.serviceWorker.controller);
   navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) {
+      hadController = true;
+      return;
+    }
     if (refreshing) return;
     refreshing = true;
     requestAppUpdateReload();

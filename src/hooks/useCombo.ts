@@ -108,17 +108,25 @@ export function useCombo() {
   ) => {
     try {
       await db.init();
-      for (const update of orderUpdates) {
-        const existing = await db.get<Combo>('combos', update.id);
-        if (existing) {
-          const updated: Combo = {
-            ...existing,
-            display_order: update.display_order,
-            updated_at: new Date().toISOString(),
-          };
-          await db.put('combos', updated);
+      await db.runReadWrite(['combos'], async (tx) => {
+        for (const update of orderUpdates) {
+          const existing = (await new Promise<Combo | undefined>((resolve, reject) => {
+            const request = tx.objectStore('combos').get(update.id);
+            request.onsuccess = () => resolve(request.result as Combo | undefined);
+            request.onerror = () => reject(request.error);
+          }));
+          if (!existing) continue;
+          await new Promise<void>((resolve, reject) => {
+            const request = tx.objectStore('combos').put({
+              ...existing,
+              display_order: update.display_order,
+              updated_at: new Date().toISOString(),
+            });
+            request.onsuccess = () => resolve();
+            request.onerror = () => reject(request.error);
+          });
         }
-      }
+      });
       // Reload only once after all updates
       bumpCatalogEpoch();
       await loadCombos();

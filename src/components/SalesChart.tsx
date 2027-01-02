@@ -1,6 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Product, Sale, SaleItem } from '../lib/indexeddb';
-import { calculateFilteredMetrics } from '../lib/metricsCalc';
 import {
   disambiguateChartLabels,
   getTimeBucket,
@@ -25,6 +24,7 @@ interface SalesChartProps {
   products?: Product[];
   categoryFilter?: string;
   productFilter?: string;
+  saleRevenue: Map<string, number>;
 }
 
 export function SalesChart({
@@ -33,6 +33,7 @@ export function SalesChart({
   products = [],
   categoryFilter = 'all',
   productFilter = 'all',
+  saleRevenue,
 }: SalesChartProps) {
   const [timeFrame, setTimeFrame] = useState<TimeFrame>('day');
   const [chartMode, setChartMode] = useState<ChartMode>('sales');
@@ -59,13 +60,6 @@ export function SalesChart({
     } = {};
 
     if (chartMode === 'sales') {
-      const attributable = calculateFilteredMetrics({
-        sales,
-        saleItems,
-        products,
-        categoryFilter,
-        productFilter,
-      }).saleRevenue;
       sales.forEach((sale) => {
         const saleDate = new Date(sale.completed_at);
         const { key, label, sortDate } = getTimeKey(saleDate);
@@ -73,7 +67,7 @@ export function SalesChart({
         if (!groupedData[key]) {
           groupedData[key] = { label, value: 0, count: 0, minDate: sortDate };
         }
-        groupedData[key].value += attributable.get(sale.id) ?? 0;
+        groupedData[key].value += saleRevenue.get(sale.id) ?? 0;
         groupedData[key].count += 1;
         if (sortDate < groupedData[key].minDate) {
           groupedData[key].minDate = sortDate;
@@ -85,19 +79,15 @@ export function SalesChart({
         saleIdToDate.set(sale.id, new Date(sale.completed_at));
       });
 
-      // Track combo instances to count each combo once
-      const processedComboInstances = new Set<string>();
-
       saleItems.forEach((item) => {
         const saleDate = saleIdToDate.get(item.sale_id);
         if (!saleDate) return;
-
-        // Skip combo component items (they're part of a combo, not individual products)
-        // Count each combo instance once instead of counting each component
-        if (item.combo_name) {
-          const instanceId = item.combo_instance_id || item.id;
-          if (processedComboInstances.has(instanceId)) return;
-          processedComboInstances.add(instanceId);
+        if (productFilter !== 'all' && item.product_id !== productFilter) return;
+        if (categoryFilter !== 'all') {
+          const category =
+            item.category ||
+            products.find((product) => product.id === item.product_id)?.category;
+          if (category !== categoryFilter) return;
         }
 
         const { key, label, sortDate } = getTimeKey(saleDate);
@@ -170,6 +160,7 @@ export function SalesChart({
     productFilter,
     products,
     saleItems,
+    saleRevenue,
     sales,
     timeFrame,
   ]);

@@ -121,6 +121,28 @@ export function minorToPesosNumber(minor: number): number {
   return Number(text);
 }
 
+/** Redondea un importe de catálogo al centavo. */
+export function roundCatalogPesos(value: number): number {
+  return minorToPesosNumber(amountToMinor(value));
+}
+
+/**
+ * Importe a cobrar en efectivo: el total de catálogo redondeado al peso,
+ * con el medio peso hacia arriba. 1428.57 y 1428.50 dan 1429; 1428.49 da 1428.
+ */
+export function cashDueMinor(totalMinor: number): number {
+  if (!Number.isSafeInteger(totalMinor) || totalMinor < 0) {
+    fail('Importe inválido');
+  }
+  const remainder = totalMinor % MINOR_PER_PESO;
+  const whole = totalMinor - remainder;
+  return remainder >= 50 ? whole + MINOR_PER_PESO : whole;
+}
+
+export function cashDuePesos(totalAmount: number): number {
+  return minorToPesosNumber(cashDueMinor(amountToMinor(totalAmount)));
+}
+
 export function billDenominationToMinor(denomination: number): number {
   if (!Number.isInteger(denomination) || denomination < 0) {
     fail('Denominación inválida');

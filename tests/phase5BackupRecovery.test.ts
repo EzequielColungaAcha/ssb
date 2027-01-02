@@ -18,9 +18,11 @@ describe('phase 5 backup, history alignment and schema', () => {
 
   it('exports with progress and imports the same synthetic copy', async () => {
     const steps: string[] = [];
-    const json = await db.exportData((step) => {
+    const exported = await db.exportData((step) => {
       steps.push(step.store);
     });
+    assert.ok(exported);
+    const json = exported.parts.join('');
     const parsed = JSON.parse(json) as { products: unknown[]; sales: unknown[] };
     assert.equal(parsed.products.length, 1);
     assert.ok(steps.includes('sales'));

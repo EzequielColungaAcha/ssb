@@ -179,6 +179,11 @@ self.addEventListener('fetch', (event) => {
           return response;
         });
         try {
+          if (self.navigator.onLine) {
+            const response = await network;
+            if (response && response.ok) return response;
+            return cached || response;
+          }
           const response = await Promise.race([
             network,
             new Promise((_, reject) =>

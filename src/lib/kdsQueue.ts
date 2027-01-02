@@ -480,7 +480,7 @@ export async function sendSaleThroughQueue(
   }
 
   await recoverKdsAttempts();
-  const current = (await readPersistedSaleForKds(saleId))?.sale;
+  let current = (await readPersistedSaleForKds(saleId))?.sale;
   if (!current) {
     return { ok: false, uncertain: false, message: 'Venta no encontrada' };
   }
@@ -498,11 +498,30 @@ export async function sendSaleThroughQueue(
     current.kds_sync !== 'synced' &&
     (current.kds_attempt_count || 0) >= MAX_ATTEMPTS
   ) {
-    return {
-      ok: false,
-      uncertain: current.kds_sync === 'uncertain',
-      message: 'Se alcanzó el tope de reintentos de cocina',
-    };
+    if (automatic || current.kds_sync !== 'failed') {
+      return {
+        ok: false,
+        uncertain: current.kds_sync === 'uncertain',
+        message: 'Se alcanzó el tope de reintentos de cocina',
+      };
+    }
+    await db.runReadWrite(['sales'], async (tx) => {
+      const sale = (await idbRequest(
+        tx.objectStore('sales').get(saleId)
+      )) as Sale | undefined;
+      if (!sale || sale.kds_sync !== 'failed') return;
+      await idbRequest(
+        tx.objectStore('sales').put({
+          ...sale,
+          kds_attempt_count: 0,
+        })
+      );
+    });
+    const refreshed = (await readPersistedSaleForKds(saleId))?.sale;
+    if (!refreshed) {
+      return { ok: false, uncertain: false, message: 'Venta no encontrada' };
+    }
+    current = refreshed;
   }
   if (current.kds_sync === 'failed' && (current.kds_attempt_count || 0) > 0) {
     await new Promise((resolve) =>
@@ -812,7 +831,6 @@ export async function drainKdsQueue(
 }
 
 export async function listUncertainKdsSales(): Promise<Sale[]> {
-  await recoverKdsAttempts();
   const sales = [
     ...(await salesBySync('uncertain')),
     ...(await salesBySync('pending')),

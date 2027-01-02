@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { useCashDrawer } from '../hooks/useCashDrawer';
 import { settleUnpaidSale } from '../lib/saleCheckout';
-import { amountToMinor, minorToPesosNumber } from '../lib/money';
+import { amountToMinor, cashDuePesos, minorToPesosNumber } from '../lib/money';
 import { resendSaleToKds } from '../lib/kdsResend';
 import { db, Sale, SaleItem } from '../lib/indexeddb';
 import { querySalesPage } from '../lib/salesPage';
@@ -187,7 +187,7 @@ export function SalesView() {
   const markChange = useMemo(() => {
     if (!selectedSale) return 0;
     return minorToPesosNumber(
-      amountToMinor(markCashReceived) - amountToMinor(selectedSale.total_amount)
+      amountToMinor(markCashReceived) - amountToMinor(cashDuePesos(selectedSale.total_amount))
     );
   }, [selectedSale, markCashReceived]);
 
@@ -218,13 +218,15 @@ export function SalesView() {
   const canMarkAsPaid = () => {
     if (!selectedSale || selectedSale.payment_method !== 'unpaid') return false;
     if (markPaymentMethod !== 'cash') return true;
-    if (markCashReceived < selectedSale.total_amount) return false;
+    if (markCashReceived < cashDuePesos(selectedSale.total_amount)) return false;
     if (markChange > 0 && !markChangeBreakdown) return false;
     return true;
   };
 
+  const settlingRef = useRef(false);
   const handleMarkAsPaid = async () => {
-    if (!selectedSale || !canMarkAsPaid()) return;
+    if (!selectedSale || !canMarkAsPaid() || settlingRef.current) return;
+    settlingRef.current = true;
 
     try {
       const updatedSale = await settleUnpaidSale({
@@ -249,7 +251,11 @@ export function SalesView() {
       toast.success('¡Pago registrado correctamente!');
     } catch (error) {
       console.error('Error marking sale as paid:', error);
-      toast.error('Error al registrar el pago');
+      if (!(error instanceof Error && error.message === 'Esta venta ya fue cobrada')) {
+        toast.error('Error al registrar el pago');
+      }
+    } finally {
+      settlingRef.current = false;
     }
   };
 
@@ -767,20 +773,26 @@ export function SalesView() {
                           });
                         }
                       } else if (item.combo_name && !item.combo_instance_id) {
-                        // Legacy format: fallback to old grouping by combo_name
-                        // Find or create a group for this combo_name
-                        let foundGroup = false;
+                        const slot = item.combo_slot_index;
+                        let targetKey: string | null = null;
                         comboInstanceGroups.forEach((group, key) => {
-                          if (key.startsWith('legacy-') && group.comboName === item.combo_name) {
-                            group.items.push(item);
-                            foundGroup = true;
+                          if (!key.startsWith(`legacy-${item.combo_name}-`)) return;
+                          const last = group.items[group.items.length - 1];
+                          const lastSlot = last?.combo_slot_index;
+                          if (slot === undefined || lastSlot === undefined || slot > lastSlot) {
+                            targetKey = key;
                           }
                         });
-                        if (!foundGroup) {
-                          comboInstanceGroups.set(`legacy-${item.combo_name}-${crypto.randomUUID()}`, {
-                            comboName: item.combo_name,
-                            items: [item],
-                          });
+                        if (targetKey) {
+                          comboInstanceGroups.get(targetKey)?.items.push(item);
+                        } else {
+                          comboInstanceGroups.set(
+                            `legacy-${item.combo_name}-${item.id}`,
+                            {
+                              comboName: item.combo_name,
+                              items: [item],
+                            }
+                          );
                         }
                       } else {
                         standaloneItems.push(item);
@@ -789,7 +801,7 @@ export function SalesView() {
 
                     // Helper to create a signature for a combo instance (for grouping identical combos)
                     const getItemSignature = (item: (typeof saleItems)[0]) => {
-                      const removed = (item.removed_ingredients || [])
+                      const removed = [...(item.removed_ingredients || [])]
                         .sort()
                         .join(',');
                       return `${item.product_name}|${removed}`;
@@ -980,6 +992,18 @@ export function SalesView() {
                     {formatPrice(selectedSale.total_amount)}
                   </span>
                 </div>
+                {cashDuePesos(selectedSale.total_amount) !==
+                  selectedSale.total_amount && (
+                  <div
+                    className='flex justify-between text-sm'
+                    style={{ color: 'var(--color-text)' }}
+                  >
+                    <span>A cobrar:</span>
+                    <span className='font-bold'>
+                      {formatPrice(cashDuePesos(selectedSale.total_amount))}
+                    </span>
+                  </div>
+                )}
                 {selectedSale.cash_received && (
                   <>
                     <div className='pt-2'>
@@ -1216,7 +1240,7 @@ export function SalesView() {
                       </div>
 
                       {/* Change display */}
-                      {markCashReceived >= selectedSale.total_amount && (
+                      {markCashReceived >= cashDuePesos(selectedSale.total_amount) && (
                         <div
                           className='p-3 rounded-lg'
                           style={{

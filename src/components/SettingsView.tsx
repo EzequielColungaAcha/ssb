@@ -237,7 +237,7 @@ export function SettingsView() {
     if (saveGenerationRef.current === generation) {
       hasUserModifiedRef.current = false;
     }
-    bumpCatalogEpoch();
+    if (settingsChanged) bumpCatalogEpoch();
     if (showToast) toast.success(t.settings.successSaving);
   };
   persistSettingsRef.current = persistSettings;
@@ -448,6 +448,7 @@ export function SettingsView() {
       // 5. Compare versions
       if (isRemoteVersionNewer(remoteVersion, __APP_VERSION__)) {
         await applyUpdate(remoteVersion);
+        setCheckingUpdate(false);
       } else {
         toast.info(t.settings.noUpdateAvailable);
         setCheckingUpdate(false);

@@ -114,7 +114,9 @@ export function buildStockDemand(
       addQty(products, product.id, line.quantity);
       continue;
     }
-    if (eventMode) continue;
+    // La demanda de materia prima se arma siempre, también en Modo Evento,
+    // para poder validar el stock. El descuento se omite después.
+    void eventMode;
     const lineDemand = lineMateriaPrimaDemand(line, snapshot);
     for (const [id, quantity] of lineDemand) {
       addQty(materiaPrima, id, quantity);
@@ -157,11 +159,16 @@ export function availableRecipeStock(
     if (link.linked_to) continue;
     const mp = snapshot.materiaPrima.get(link.materia_prima_id);
     if (!mp) return 0;
-    const qty = link.is_variable ? (link.min_quantity ?? 1) : link.quantity;
+    const qty = link.is_variable
+      ? (link.default_quantity ?? link.min_quantity ?? 1)
+      : link.quantity;
     if (qty <= 0) continue;
     minStock = Math.min(minStock, Math.floor(mp.stock / qty));
     if (link.is_variable) {
-      variableMin.set(link.materia_prima_id, link.min_quantity ?? 1);
+      variableMin.set(
+        link.materia_prima_id,
+        link.default_quantity ?? link.min_quantity ?? 1
+      );
     }
   }
 
@@ -212,4 +219,40 @@ export function cartCanFulfill(
   } catch {
     return false;
   }
+}
+
+export function countFulfillableCopies(
+  unitLines: StockLine[],
+  occupiedLines: StockLine[],
+  snapshot: StockSnapshot
+): number {
+  if (unitLines.length === 0) return 0;
+  let occupied: StockDemand;
+  let unit: StockDemand;
+  try {
+    occupied = buildStockDemand(occupiedLines, snapshot, false);
+    unit = buildStockDemand(unitLines, snapshot, false);
+  } catch {
+    return 0;
+  }
+
+  let units = Infinity;
+  const consider = (stock: number, used: number, need: number) => {
+    if (need <= 0) return;
+    units = Math.min(units, Math.floor((stock - used) / need));
+  };
+  for (const [productId, need] of unit.products) {
+    const product = snapshot.products.get(productId);
+    consider(product?.stock ?? 0, occupied.products.get(productId) ?? 0, need);
+  }
+  for (const [materiaPrimaId, need] of unit.materiaPrima) {
+    const materia = snapshot.materiaPrima.get(materiaPrimaId);
+    consider(
+      materia?.stock ?? 0,
+      occupied.materiaPrima.get(materiaPrimaId) ?? 0,
+      need
+    );
+  }
+  if (!Number.isFinite(units) || units < 1) return 0;
+  return units;
 }

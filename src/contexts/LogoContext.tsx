@@ -63,11 +63,9 @@ export function LogoProvider({ children }: { children: React.ReactNode }) {
       setLogoConfig(config);
       await syncActiveBranding({
         acronym: config.acronym,
-        logo_image: config.logo_image,
       });
       applyLocal({
         acronym: config.acronym,
-        logo_image: config.logo_image,
       });
     } catch (error) {
       console.error('Error updating logo config:', error);

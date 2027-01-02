@@ -19,7 +19,11 @@ export function DeleteBusinessSection() {
       await deleteBusiness(business.id);
     } catch (error) {
       console.error(error);
-      toast.error('No se pudo eliminar el negocio');
+      toast.error(
+        error instanceof Error && error.message
+          ? error.message
+          : 'No se pudo eliminar el negocio'
+      );
       setDeleting(false);
     }
   };

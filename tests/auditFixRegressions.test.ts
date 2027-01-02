@@ -727,13 +727,20 @@ describe('audit fix regressions', () => {
       scheduledTime: null,
       customerName: null,
       orderType: 'delivery',
-      deliveryAddress: null,
+      deliveryAddress: 'Calle 1',
     });
+    await assert.rejects(
+      updateSaleMeta({
+        saleId: sale.id,
+        orderType: 'delivery',
+        deliveryAddress: null,
+      })
+    );
     const payload = await buildCurrentSaleKdsPayload(sale.id);
     assert.equal(payload?.scheduled_time, null);
     assert.equal(payload?.customer_name, null);
     assert.equal(payload?.order_type, 'delivery');
-    assert.equal(payload?.delivery_address, null);
+    assert.equal(payload?.delivery_address, 'Calle 1');
   });
 
   it('rereads the sale so a later resend uses PUT, including concurrent sends', async () => {
@@ -907,7 +914,12 @@ describe('audit fix regressions', () => {
     );
     assert.ok(assets.length > 1);
     for (const asset of assets) {
-      assert.match(sw, new RegExp(asset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+      const listed = new RegExp(asset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      if (/^chart-.*\.js$/.test(asset)) {
+        assert.doesNotMatch(sw, listed);
+        continue;
+      }
+      assert.match(sw, listed);
     }
   });
 });

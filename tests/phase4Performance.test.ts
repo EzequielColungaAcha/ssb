@@ -53,7 +53,7 @@ describe('phase 4 reads, pages and formatters', () => {
       sale_id: 'sale-1',
       created_at: at,
     });
-    const page = await queryCashMovementsPage(100);
+    const page = await queryCashMovementsPage({ pageSize: 100 });
     assert.equal(page.movements.length, 1);
     assert.equal(page.saleNumbers['sale-1'], '77');
   });

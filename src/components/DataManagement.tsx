@@ -1,7 +1,13 @@
 import React, { useState } from 'react';
 import { Download, Upload, AlertTriangle, Trash2 } from 'lucide-react';
 import { db } from '../lib/indexeddb';
-import { inspectImportJson } from '../lib/dataBackup';
+import {
+  EXPORT_WARN_BYTES,
+  inspectImportJson,
+  salesFingerprint,
+} from '../lib/dataBackup';
+import { syncActiveBranding } from '../lib/businessRegistry';
+import type { LogoConfig, Sale } from '../lib/indexeddb';
 
 export function DataManagement() {
   const [importing, setImporting] = useState(false);
@@ -15,11 +21,23 @@ export function DataManagement() {
   const handleExport = async () => {
     try {
       setError(null);
-      const jsonData = await db.exportData((step) => {
-        setProgress(`Exportando ${step.store}: ${step.done}/${step.total}`);
-      });
+      const exported = await db.exportData(
+        (step) => {
+          setProgress(`Exportando ${step.store}: ${step.done}/${step.total}`);
+        },
+        {
+          confirmLargeExport: (sizeBytes) => {
+            if (sizeBytes < EXPORT_WARN_BYTES) return true;
+            const sizeMb = sizeBytes / (1024 * 1024);
+            return window.confirm(
+              `La copia pesa ${sizeMb.toFixed(1)} MB. ¿Querés descargarla?`
+            );
+          },
+        }
+      );
       setProgress(null);
-      const blob = new Blob([jsonData], { type: 'application/json' });
+      if (!exported) return;
+      const blob = new Blob(exported.parts, { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -45,7 +63,8 @@ export function DataManagement() {
       setError(null);
       const text = await file.text();
       const inspection = inspectImportJson(text);
-      const currentSales = await db.getAll<{ completed_at: string }>('sales');
+      let currentSales = await db.getAll<Sale>('sales');
+      let confirmedSalesFingerprint = salesFingerprint(currentSales);
       const counts = `Productos ${inspection.counts.products}, ventas ${inspection.counts.sales}, líneas ${inspection.counts.sale_items}, caja ${inspection.counts.cash_drawer}.`;
       const warningText =
         inspection.warnings.length > 0
@@ -56,30 +75,50 @@ export function DataManagement() {
       );
       if (!confirmed) return;
       let confirmReplaceNewer = false;
-      try {
-        await db.importData(text, {
-          onProgress: (step) => {
-            setProgress(`Importando ${step.store}: ${step.done}/${step.total}`);
-          },
-        });
-      } catch (error) {
-        if (
-          error instanceof Error &&
-          error.message.includes('más recientes')
-        ) {
-          confirmReplaceNewer = window.confirm(
-            `${error.message}\nVentas actuales: ${currentSales.length}. Ventas de la copia: ${inspection.counts.sales}.`
-          );
-          if (!confirmReplaceNewer) throw error;
+      for (;;) {
+        try {
           await db.importData(text, {
-            confirmReplaceNewer: true,
+            confirmReplaceNewer,
+            confirmedSalesFingerprint,
             onProgress: (step) => {
               setProgress(`Importando ${step.store}: ${step.done}/${step.total}`);
             },
           });
-        } else {
+          break;
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          if (
+            error.message.includes('más recientes') ||
+            error.message.includes('no tiene ventas')
+          ) {
+            confirmReplaceNewer = window.confirm(
+              `${error.message}\nVentas actuales: ${currentSales.length}. Ventas de la copia: ${inspection.counts.sales}.`
+            );
+            if (!confirmReplaceNewer) {
+              setError('Importación cancelada.');
+              return;
+            }
+            continue;
+          }
+          if (error.message.includes('cambiaron después de la confirmación')) {
+            currentSales = await db.getAll<Sale>('sales');
+            confirmedSalesFingerprint = salesFingerprint(currentSales);
+            const again = window.confirm(
+              `${error.message}\nVentas actuales: ${currentSales.length}.`
+            );
+            if (!again) {
+              setError('Importación cancelada.');
+              return;
+            }
+            confirmReplaceNewer = false;
+            continue;
+          }
           throw error;
         }
+      }
+      const logos = await db.getAll<LogoConfig>('logo_config');
+      if (logos[0]) {
+        await syncActiveBranding({ acronym: logos[0].acronym });
       }
       setSuccess(
         `Datos importados correctamente. ${counts} Recargá la página para ver los cambios.`

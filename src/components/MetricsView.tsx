@@ -8,11 +8,11 @@ import {
   BarChart3,
   Clock,
 } from 'lucide-react';
-import { useSales } from '../hooks/useSales';
 import { useProducts } from '../hooks/useProducts';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
 import {
   db,
+  Sale,
   SaleItem,
   ProductMateriaPrima,
   Product,
@@ -173,13 +173,14 @@ function InventoryCategoryStats({
 }
 
 export function MetricsView() {
-  const { sales, loading } = useSales();
   const { products } = useProducts();
   const { materiaPrima } = useMateriaPrima();
   const metricsGeneration = React.useRef(0);
-  const saleItemsCache = React.useRef<SaleItem[] | null>(null);
-  const saleItemsLoad = React.useRef<Promise<SaleItem[]> | null>(null);
-  const salesCacheKey = React.useRef('');
+  const [loading, setLoading] = useState(true);
+  const [rangeSales, setRangeSales] = useState<Sale[]>([]);
+  const [saleRevenue, setSaleRevenue] = useState<Map<string, number>>(
+    () => new Map()
+  );
 
   const [topProducts, setTopProducts] = useState<ProductSales[]>([]);
   const [allSoldProducts, setAllSoldProducts] = useState<ProductSales[]>([]);
@@ -194,42 +195,46 @@ export function MetricsView() {
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
   const [specificDate, setSpecificDate] = useState<string>('');
-  const [filteredSalesState, setFilteredSalesState] = useState<typeof sales>(
-    []
-  );
+  const [filteredSalesState, setFilteredSalesState] = useState<Sale[]>([]);
 
-  const filterSalesByDate = useCallback(
-    (salesToFilter: typeof sales) => {
-      const range = resolveDateRange({
-        dateFilter,
-        startDate,
-        endDate,
-        specificDate,
-      });
-      if (!range) return salesToFilter;
-
-      return salesToFilter.filter((sale) => {
-        const saleDate = new Date(sale.completed_at);
-        return saleDate >= range.start && saleDate < range.end;
-      });
-    },
-    [dateFilter, endDate, specificDate, startDate]
-  );
   const [chartSaleItems, setChartSaleItems] = useState<SaleItem[]>([]);
 
   const calculateMetrics = useCallback(async () => {
     const generation = ++metricsGeneration.current;
     await db.init();
-    const dateFilteredSales = filterSalesByDate(sales);
-    const nextSalesKey = sales.map((sale) => sale.id).join(',');
-    if (!saleItemsCache.current || salesCacheKey.current !== nextSalesKey) {
-      if (!saleItemsLoad.current || salesCacheKey.current !== nextSalesKey) {
-        salesCacheKey.current = nextSalesKey;
-        saleItemsLoad.current = db.getAll<SaleItem>('sale_items');
-      }
-      saleItemsCache.current = await saleItemsLoad.current;
+    const range = resolveDateRange({
+      dateFilter,
+      startDate,
+      endDate,
+      specificDate,
+    });
+    if (dateFilter === 'custom' && startDate && endDate && startDate > endDate) {
+      setRangeSales([]);
+      setFilteredSalesState([]);
+      setChartSaleItems([]);
+      setSaleRevenue(new Map());
+      setTotalProfit(0);
+      setFilteredRevenue(0);
+      setAllSoldProducts([]);
+      setTopProducts([]);
+      setMostProfitableProducts([]);
+      setLoading(false);
+      return;
     }
-    const saleItems = saleItemsCache.current;
+    const dateFilteredSales = range
+      ? await db.getAllByIndexRange<Sale>(
+          'sales',
+          'completed_at',
+          IDBKeyRange.bound(range.start.toISOString(), range.end.toISOString(), false, true)
+        )
+      : await db.getAllByIndex<Sale>('sales', 'completed_at');
+    const saleItems = (
+      await Promise.all(
+        dateFilteredSales.map((sale) =>
+          db.getAllByIndex<SaleItem>('sale_items', 'sale_id', sale.id)
+        )
+      )
+    ).flat();
     if (generation !== metricsGeneration.current) return;
 
     const result = calculateFilteredMetrics({
@@ -241,8 +246,10 @@ export function MetricsView() {
     });
     if (generation !== metricsGeneration.current) return;
 
+    setRangeSales(dateFilteredSales);
     setFilteredSalesState(result.filteredSales);
     setChartSaleItems(saleItems);
+    setSaleRevenue(result.saleRevenue);
     setTotalProfit(result.profit);
     setFilteredRevenue(result.revenue);
     setAllSoldProducts(result.productSales);
@@ -250,12 +257,15 @@ export function MetricsView() {
     setMostProfitableProducts(
       [...result.productSales].sort((a, b) => b.profit - a.profit).slice(0, 5)
     );
+    setLoading(false);
   }, [
     categoryFilter,
-    filterSalesByDate,
+    dateFilter,
+    endDate,
     productFilter,
     products,
-    sales,
+    specificDate,
+    startDate,
   ]);
   const filteredProducts =
     categoryFilter === 'all'
@@ -401,11 +411,8 @@ export function MetricsView() {
   }, []);
 
   useEffect(() => {
-    if (loading) return;
     calculateMetrics();
   }, [
-    loading,
-    sales,
     categoryFilter,
     productFilter,
     dateFilter,
@@ -468,7 +475,7 @@ export function MetricsView() {
                 className='text-sm opacity-60'
                 style={{ color: 'var(--color-text)' }}
               >
-                Product:
+                Producto:
               </span>
               <select
                 value={productFilter}
@@ -480,7 +487,7 @@ export function MetricsView() {
                   borderColor: 'var(--color-primary)',
                 }}
               >
-                <option value='all'>All Products</option>
+                <option value='all'>Todos los productos</option>
                 {filteredProducts.map((product) => (
                   <option key={product.id} value={product.id}>
                     {product.name}
@@ -529,6 +536,12 @@ export function MetricsView() {
             />
           )}
 
+          {dateFilter === 'custom' && startDate && endDate && startDate > endDate && (
+            <p className='text-sm font-semibold' style={{ color: 'var(--color-accent)' }}>
+              La fecha inicial no puede ser posterior a la fecha final.
+            </p>
+          )}
+
           {dateFilter === 'custom' && (
             <>
               <input
@@ -546,7 +559,7 @@ export function MetricsView() {
                 className='text-sm opacity-60'
                 style={{ color: 'var(--color-text)' }}
               >
-                to
+                a
               </span>
               <input
                 type='date'
@@ -736,6 +749,7 @@ export function MetricsView() {
           products={products}
           categoryFilter={categoryFilter}
           productFilter={productFilter}
+          saleRevenue={saleRevenue}
         />
       </div>
 
@@ -1021,7 +1035,7 @@ export function MetricsView() {
       <ProductDossier
         products={products}
         materiaPrima={materiaPrima}
-        sales={sales}
+        sales={rangeSales}
         saleItems={chartSaleItems}
         dateFilter={dateFilter}
         startDate={startDate}

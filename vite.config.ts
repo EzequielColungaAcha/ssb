@@ -37,6 +37,7 @@ const updateManifestVersion = (): Plugin => {
       try {
         const assetUrls = Object.keys(bundle)
           .filter((fileName) => fileName.endsWith('.js') || fileName.endsWith('.css'))
+          .filter((fileName) => !/(^|\/)chart-[^/]+\.js$/.test(fileName))
           .sort()
           .map((fileName) => `./${fileName}`);
         const precacheUrls = [

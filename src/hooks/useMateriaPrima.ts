@@ -2,15 +2,13 @@ import { useState, useEffect, useCallback } from 'react';
 import {
   db,
   MateriaPrima,
-  priceValuesDiffer,
   ProductMateriaPrima,
-  Product,
-  recordPriceChange,
   type SaleStockDeductions,
 } from '../lib/indexeddb';
 import { applyMateriaDeductions } from '../lib/localStock';
-import { priceFromMarkup } from '../lib/pricing';
 import { bumpCatalogEpoch } from '../lib/catalogEpoch';
+import { saveMateriaPrimaUpdate } from '../lib/materiaPrimaSave';
+import type { StockEdit } from '../lib/productSave';
 
 export function useMateriaPrima() {
   const [materiaPrima, setMateriaPrima] = useState<MateriaPrima[]>([]);
@@ -100,35 +98,11 @@ export function useMateriaPrima() {
 
   const updateMateriaPrima = async (
     id: string,
-    updates: Partial<MateriaPrima>
+    updates: Partial<MateriaPrima>,
+    stockEdit?: StockEdit
   ) => {
     try {
-      await db.init();
-      const existing = await db.get<MateriaPrima>('materia_prima', id);
-      if (!existing) throw new Error('Materia prima not found');
-
-      const updated: MateriaPrima = {
-        ...existing,
-        ...updates,
-        updated_at: new Date().toISOString(),
-      };
-      await db.put('materia_prima', updated);
-      bumpCatalogEpoch();
-
-      if (
-        updates.cost_per_unit !== undefined &&
-        priceValuesDiffer(existing.cost_per_unit, updated.cost_per_unit)
-      ) {
-        await recordPriceChange({
-          entity_type: 'materia_prima',
-          entity_id: id,
-          field: 'cost_per_unit',
-          previous_value: existing.cost_per_unit,
-          new_value: updated.cost_per_unit,
-        });
-        await recalculateAffectedProductsCost(id);
-      }
-
+      await saveMateriaPrimaUpdate(id, updates, stockEdit);
       await loadMateriaPrima();
     } catch (error) {
       console.error('Error updating materia prima:', error);
@@ -341,61 +315,6 @@ export function useMateriaPrima() {
     } catch (error) {
       console.error('Error calculating product cost:', error);
       return 0;
-    }
-  };
-
-  const recalculateAffectedProductsCost = async (materiaPrimaId: string) => {
-    try {
-      await db.init();
-
-      // Find all product links using this materia prima
-      const links = await db.getAllByIndex<ProductMateriaPrima>(
-        'product_materia_prima',
-        'materia_prima_id',
-        materiaPrimaId
-      );
-
-      // Get unique product IDs
-      const productIds = [...new Set(links.map((l) => l.product_id))];
-
-      // Recalculate and update each product
-      for (const productId of productIds) {
-        const cost = await calculateProductCost(productId);
-        const product = await db.get<Product>('products', productId);
-        if (product && product.uses_materia_prima) {
-          const price =
-            product.price_type === 'markup'
-              ? priceFromMarkup(cost, product.markup_percent ?? 0)
-              : product.price;
-          await db.put('products', {
-            ...product,
-            production_cost: cost,
-            price,
-            updated_at: new Date().toISOString(),
-          });
-          if (priceValuesDiffer(product.production_cost, cost)) {
-            await recordPriceChange({
-              entity_type: 'product',
-              entity_id: productId,
-              field: 'production_cost',
-              previous_value: product.production_cost,
-              new_value: cost,
-            });
-          }
-          if (priceValuesDiffer(product.price, price)) {
-            await recordPriceChange({
-              entity_type: 'product',
-              entity_id: productId,
-              field: 'price',
-              previous_value: product.price,
-              new_value: price,
-            });
-          }
-        }
-      }
-    } catch (error) {
-      console.error('Error recalculating affected products cost:', error);
-      throw error;
     }
   };
 

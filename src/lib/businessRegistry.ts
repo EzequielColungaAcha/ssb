@@ -227,7 +227,7 @@ function businessFromLogo(
     id: crypto.randomUUID(),
     name,
     acronym: acronym || (dbName === LEGACY_DB_NAME ? 'SSB' : 'POS'),
-    logo_image: logo?.logo_image,
+    logo_image: undefined,
     dbName,
     created_at: new Date().toISOString(),
   };
@@ -462,8 +462,9 @@ export async function createBusiness(input: {
     database.close();
   }
 
-  await commitCreatedBusiness(business);
-  return business;
+  const stored = { ...business, logo_image: undefined };
+  await commitCreatedBusiness(stored);
+  return stored;
 }
 
 export async function activateBusiness(
@@ -521,6 +522,15 @@ function deleteDatabase(name: string): Promise<void> {
 }
 
 export async function deleteBusiness(id: string): Promise<void> {
+  const { isPosCheckoutBusy, isPosCartOpen } = await import('./posBusy');
+  if (isPosCheckoutBusy()) {
+    throw new Error('Hay un cobro en curso');
+  }
+  if (isPosCartOpen()) {
+    throw new Error('Hay un pedido abierto');
+  }
+  await db.init();
+  assertImportUnlocked(db.databaseName);
   const businesses = await listBusinesses();
   const target = businesses.find((business) => business.id === id);
   if (!target) return;

@@ -167,6 +167,12 @@ describe('phase 2 kitchen queue and import', () => {
       cash_drawer: [],
       cash_movements: [],
       logo_config: [],
+      materia_prima: [],
+      product_materia_prima: [],
+      combos: [],
+      app_settings: await db.getAll('app_settings'),
+      kds_orders: [],
+      price_history: [],
     };
     const inspection = inspectImportJson(JSON.stringify(payload));
     assert.equal(inspection.warnings.length, 1);
@@ -177,8 +183,9 @@ describe('phase 2 kitchen queue and import', () => {
 
   it('rejects checkout while a replacement is in progress', async () => {
     const exported = await db.exportData();
+    assert.ok(exported);
     let duringImport: Promise<unknown> | null = null;
-    await db.importData(exported, {
+    await db.importData(exported.parts.join(''), {
       confirmReplaceNewer: true,
       onProgress: (step) => {
         if (step.store !== 'sales' || duringImport) return;

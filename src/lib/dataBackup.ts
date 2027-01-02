@@ -25,6 +25,15 @@ export interface BackupDatabase {
   ): Promise<T>;
 }
 
+const OPTIONAL_IMPORT_STORES = [
+  'materia_prima',
+  'product_materia_prima',
+  'combos',
+  'app_settings',
+  'kds_orders',
+  'price_history',
+] as const;
+
 export interface ImportPayload {
   products: unknown[];
   sales: unknown[];
@@ -379,47 +388,98 @@ export function inspectImportJson(jsonString: string): ImportInspection {
   return validateImportRelations(validateImportData(JSON.parse(jsonString)));
 }
 
+export const EXPORT_WARN_BYTES = 5 * 1024 * 1024;
+const IMPORT_WRITE_BATCH = 100;
+
+export interface ExportFile {
+  parts: string[];
+  sizeBytes: number;
+}
+
+export function salesFingerprint(sales: Sale[]): string {
+  const rows = [...sales]
+    .sort((left, right) => left.id.localeCompare(right.id))
+    .map((sale) => {
+      const record = sale as unknown as Record<string, unknown>;
+      const ordered: Record<string, unknown> = {};
+      for (const key of Object.keys(record).sort()) {
+        ordered[key] = record[key];
+      }
+      return ordered;
+    });
+  return JSON.stringify(rows);
+}
+
+function exportedStoreRows(store: string, rows: unknown[]): unknown[] {
+  if (store !== 'app_settings') return rows;
+  return rows.map((row) => {
+    if (!row || typeof row !== 'object') return row;
+    const settings = { ...(row as Record<string, unknown>) };
+    delete settings.import_lock_owner;
+    delete settings.import_lock_expires_at;
+    return settings;
+  });
+}
+
+export function estimateExportSize(
+  stores: string[],
+  snapshot: Record<string, unknown[]>
+): number {
+  let size = 2;
+  for (let storeIndex = 0; storeIndex < stores.length; storeIndex++) {
+    const store = stores[storeIndex];
+    const rows = exportedStoreRows(store, snapshot[store] || []);
+    size += JSON.stringify(store).length + 1 + JSON.stringify(rows).length;
+    if (storeIndex < stores.length - 1) size += 1;
+  }
+  return size;
+}
+
+const EXPORT_STORES = [
+  'products',
+  'sales',
+  'sale_items',
+  'cash_drawer',
+  'cash_movements',
+  'logo_config',
+  'materia_prima',
+  'product_materia_prima',
+  'combos',
+  'app_settings',
+  'kds_orders',
+  'price_history',
+];
+
 export async function exportBusinessData(
   service: BackupDatabase,
-  onProgress?: (progress: { store: string; done: number; total: number }) => void
-): Promise<string> {
+  onProgress?: (progress: { store: string; done: number; total: number }) => void,
+  options?: {
+    confirmLargeExport?: (sizeBytes: number) => boolean | Promise<boolean>;
+  }
+): Promise<ExportFile | null> {
     await service.init();
-    const stores = [
-      'products',
-      'sales',
-      'sale_items',
-      'cash_drawer',
-      'cash_movements',
-      'logo_config',
-      'materia_prima',
-      'product_materia_prima',
-      'combos',
-      'app_settings',
-      'kds_orders',
-      'price_history',
-    ];
-    const chunks: string[] = ['{'];
+    const stores = EXPORT_STORES;
     const snapshot = await service.readStoresSnapshot(stores);
+    const estimatedBytes = estimateExportSize(stores, snapshot);
+    if (
+      estimatedBytes >= EXPORT_WARN_BYTES &&
+      options?.confirmLargeExport &&
+      !(await options.confirmLargeExport(estimatedBytes))
+    ) {
+      return null;
+    }
+    const parts: string[] = ['{'];
     for (let storeIndex = 0; storeIndex < stores.length; storeIndex++) {
       const store = stores[storeIndex];
-      const rows = snapshot[store] || [];
+      const exportedRows = exportedStoreRows(store, snapshot[store] || []);
       onProgress?.({ store, done: storeIndex + 1, total: stores.length });
-      const exportedRows =
-        store === 'app_settings'
-          ? rows.map((row) => {
-              if (!row || typeof row !== 'object') return row;
-              const settings = { ...(row as Record<string, unknown>) };
-              delete settings.import_lock_owner;
-              delete settings.import_lock_expires_at;
-              return settings;
-            })
-          : rows;
-      chunks.push(`${JSON.stringify(store)}:${JSON.stringify(exportedRows)}`);
-      if (storeIndex < stores.length - 1) chunks.push(',');
+      parts.push(`${JSON.stringify(store)}:${JSON.stringify(exportedRows)}`);
+      if (storeIndex < stores.length - 1) parts.push(',');
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
-    chunks.push('}');
-    return chunks.join('');
+    parts.push('}');
+    const sizeBytes = parts.reduce((sum, part) => sum + part.length, 0);
+    return { parts, sizeBytes };
   }
 
 export async function importBusinessData(
@@ -427,14 +487,23 @@ export async function importBusinessData(
   jsonString: string,
   options?: {
     confirmReplaceNewer?: boolean;
+    confirmedSalesFingerprint?: string;
     onProgress?: (progress: { store: string; done: number; total: number }) => void;
   }
 ): Promise<ImportInspection> {
     const parsed: unknown = JSON.parse(jsonString);
     const data = validateImportData(parsed);
     const inspection = validateImportRelations(data);
+    const omittedStores = OPTIONAL_IMPORT_STORES.filter(
+      (store) =>
+        !parsed ||
+        typeof parsed !== 'object' ||
+        !Object.prototype.hasOwnProperty.call(parsed, store)
+    );
     await service.init();
     const currentSales = await service.getAll<Sale>('sales');
+    const confirmedSalesFingerprint =
+      options?.confirmedSalesFingerprint ?? salesFingerprint(currentSales);
     const currentLatest = currentSales.reduce<string | null>((latest, sale) => {
       if (!latest || sale.completed_at > latest) return sale.completed_at;
       return latest;
@@ -513,14 +582,55 @@ export async function importBusinessData(
 
       const stores = BUSINESS_STORES.filter((name) => service.hasStore(name));
       await service.runImportReadWrite([...stores], async (tx) => {
+        const currentSales = (await idbRequest(
+          tx.objectStore('sales').getAll()
+        )) as Sale[];
+        if (salesFingerprint(currentSales) !== confirmedSalesFingerprint) {
+          throw new Error(
+            'Las ventas cambiaron después de la confirmación. Confirmá de nuevo para continuar.'
+          );
+        }
+        const currentLatest = currentSales.reduce<string | null>((latest, sale) => {
+          if (!latest || sale.completed_at > latest) return sale.completed_at;
+          return latest;
+        }, null);
+        if (
+          currentLatest &&
+          inspection.latestSaleAt &&
+          currentLatest > inspection.latestSaleAt &&
+          !options?.confirmReplaceNewer
+        ) {
+          throw new Error(
+            `La base actual tiene ventas más recientes (${currentSales.length}) que la copia (${data.sales.length}). Confirmá el reemplazo para continuar.`
+          );
+        }
+        if (
+          currentSales.length > 0 &&
+          !inspection.latestSaleAt &&
+          !options?.confirmReplaceNewer
+        ) {
+          throw new Error(
+            `La base actual tiene ${currentSales.length} ventas y la copia no tiene ventas. Confirmá el reemplazo para continuar.`
+          );
+        }
+        for (const store of omittedStores) {
+          if (!service.hasStore(store)) continue;
+          const count = await idbRequest(tx.objectStore(store).count());
+          if (count > 0) {
+            throw new Error(
+              `La copia omite ${store} y la base actual tiene datos. No se reemplazó nada.`
+            );
+          }
+        }
         for (const name of stores) {
           await idbRequest(tx.objectStore(name).clear());
         }
         const write = async (name: string, rows: unknown[], done: number) => {
           if (!service.hasStore(name)) return;
           const objectStore = tx.objectStore(name);
-          for (const row of rows) {
-            await idbRequest(objectStore.add(row));
+          for (let index = 0; index < rows.length; index += IMPORT_WRITE_BATCH) {
+            const batch = rows.slice(index, index + IMPORT_WRITE_BATCH);
+            await Promise.all(batch.map((row) => idbRequest(objectStore.add(row))));
           }
           const nextExpiry = Date.now() + IMPORT_LOCK_MS;
           publishImportLock(dbName, owner, nextExpiry);

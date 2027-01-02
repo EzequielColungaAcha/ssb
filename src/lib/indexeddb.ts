@@ -4,6 +4,12 @@ import type { ImportInspection } from './dataBackup';
 
 export const DB_VERSION = 12;
 
+function usableStoredKdsId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const id = value.trim();
+  return id.length > 0 ? id : undefined;
+}
+
 function ensureIndex(
   store: IDBObjectStore,
   name: string,
@@ -130,6 +136,7 @@ export interface Sale {
   id: string;
   sale_number: string;
   total_amount: number;
+  cash_due?: number;
   payment_method: 'cash' | 'online' | 'card' | 'on_delivery' | 'unpaid';
   cash_received?: number;
   change_given?: number;
@@ -391,6 +398,29 @@ class IndexedDBService {
     this.currentName = target;
     this.lastOpenedName = target;
     this.isInitialized = true;
+    await this.backfillMissingKdsSync();
+  }
+
+  private async backfillMissingKdsSync(): Promise<void> {
+    if (!this.db || !this.db.objectStoreNames.contains('sales')) return;
+    const sales = await this.getAll<Sale>('sales');
+    const updates = sales.filter((sale) => !sale.kds_sync && usableStoredKdsId(sale.kds_order_id));
+    if (updates.length === 0) return;
+    await this.runReadWrite(['sales'], async (tx) => {
+      for (const sale of updates) {
+        const current = (await idbRequest(tx.objectStore('sales').get(sale.id))) as Sale | undefined;
+        if (!current || current.kds_sync) continue;
+        const orderId = usableStoredKdsId(current.kds_order_id);
+        if (!orderId) continue;
+        await idbRequest(
+          tx.objectStore('sales').put({
+            ...current,
+            kds_sync: 'synced',
+            kds_order_id: orderId,
+          })
+        );
+      }
+    });
   }
 
   close(): void {
@@ -562,6 +592,19 @@ class IndexedDBService {
     });
   }
 
+  async getAllByIndexRange<T>(
+    storeName: string,
+    indexName: string,
+    range: IDBKeyRange
+  ): Promise<T[]> {
+    await this.init();
+    return new Promise((resolve, reject) => {
+      const request = this.getStore(storeName).index(indexName).getAll(range);
+      request.onsuccess = () => resolve(request.result as T[]);
+      request.onerror = () => reject(request.error);
+    });
+  }
+
   async iterateIndexReverse<T>(
     storeName: string,
     indexName: string,
@@ -600,10 +643,13 @@ class IndexedDBService {
   }
 
   async exportData(
-    onProgress?: (progress: { store: string; done: number; total: number }) => void
-  ): Promise<string> {
+    onProgress?: (progress: { store: string; done: number; total: number }) => void,
+    options?: {
+      confirmLargeExport?: (sizeBytes: number) => boolean | Promise<boolean>;
+    }
+  ): Promise<{ parts: string[]; sizeBytes: number } | null> {
     const { exportBusinessData } = await import('./dataBackup');
-    return exportBusinessData(this, onProgress);
+    return exportBusinessData(this, onProgress, options);
   }
 
   async iterateStore(
@@ -659,6 +705,7 @@ class IndexedDBService {
     jsonString: string,
     options?: {
       confirmReplaceNewer?: boolean;
+      confirmedSalesFingerprint?: string;
       onProgress?: (progress: { store: string; done: number; total: number }) => void;
     }
   ): Promise<ImportInspection> {

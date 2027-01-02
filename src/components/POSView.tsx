@@ -67,6 +67,7 @@ import {
   applySaleEdit,
   checkoutSale,
   KDS_POST_WITHOUT_ID_MESSAGE,
+  markSaleDeliveredByNumber,
   markSaleKdsSync,
   persistedKdsOrderId,
   readPersistedSaleForKds,
@@ -82,16 +83,20 @@ import { planSaleEdit } from '../lib/saleEditMatch';
 import {
   availableRecipeStock,
   cartCanFulfill,
+  countFulfillableCopies,
   snapshotFromCatalog,
   type StockLine,
 } from '../lib/saleStock';
+import {
+  applyGroupedIngredientToggle,
+  kdsComboInstances,
+} from '../lib/kdsIngredientEdit';
 import { setPosBusyState } from '../lib/posBusy';
 import { useCashDrawer } from '../hooks/useCashDrawer';
 import { findOptimalChange } from '../lib/cashChange';
 import {
   cartSubtotalMinor,
   cartTotalPesos,
-  withDeliveryMinor,
 } from '../lib/cartTotal';
 import { amountToMinor, minorToPesosNumber } from '../lib/money';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
@@ -112,8 +117,11 @@ import {
   calculatedFixedComboPriceIsSellable,
   defaultComboSelectionsFromSlots,
   pricePartsFromComboSelections,
-  resolveComboPrice,
+  resolveComboUnitPrice,
+  variableIngredientExtra,
 } from '../lib/pricing';
+import { cashDuePesos } from '../lib/money';
+import { editSaleTotal } from '../lib/editSaleTotal';
 import { ViewLoader } from './LoadingScreen';
 import { PosCustomerNameField } from './pos/PosCustomerNameField';
 import {
@@ -308,12 +316,14 @@ const SortableProductItem = memo(function SortableProductItem({
           isOutOfStock
             ? 'opacity-50 cursor-not-allowed'
             : isLocked
-            ? 'hover:shadow-xl hover:scale-105 select-none'
+            ? 'hover:shadow-xl select-none'
             : 'cursor-move'
         }`}
         style={{
           backgroundColor: 'var(--color-primary)',
           color: 'var(--color-on-primary)',
+          contentVisibility: 'auto',
+          containIntrinsicSize: '160px',
         }}
       >
         {isOutOfStock && (
@@ -411,12 +421,14 @@ const SortableComboItem = memo(function SortableComboItem({
           isOutOfStock
             ? 'opacity-50 cursor-not-allowed'
             : isLocked
-            ? 'hover:shadow-xl hover:scale-105 select-none'
+            ? 'hover:shadow-xl select-none'
             : 'cursor-move'
         }`}
         style={{
           backgroundColor: 'var(--color-accent)',
           color: 'var(--color-on-accent)',
+          contentVisibility: 'auto',
+          containIntrinsicSize: '160px',
         }}
       >
         {isOutOfStock && (
@@ -673,9 +685,8 @@ const PosCatalogGrid = memo(function PosCatalogGrid({
                           product.id
                         )}
                         isOutOfStock={
-                          product.uses_materia_prima && !productStocksReady
-                            ? false
-                            : getProductStock(product) <= 0
+                          (product.uses_materia_prima && !productStocksReady) ||
+                          getProductStock(product) <= 0
                         }
                       />
                     ))}
@@ -808,6 +819,8 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   const { syncThemeToKDS } = useTheme();
 
   const [cart, setCart] = useState<CartItem[]>([]);
+  const cartRef = useRef<CartItem[]>([]);
+  cartRef.current = cart;
   const [showPayment, setShowPayment] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<
     'cash' | 'online' | 'card' | 'on_delivery' | 'unpaid'
@@ -862,6 +875,8 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   const showKdsPanelRef = useRef(false);
   showKdsPanelRef.current = showKdsPanel;
   const kdsWatchingRef = useRef(false);
+  const catalogEpochSeen = useRef(readCatalogEpoch());
+  const catalogStampSeen = useRef(readCatalogStamp());
 
   // KDS inline ingredient editing state
   const [kdsEditingIngredients, setKdsEditingIngredients] = useState<{
@@ -943,6 +958,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     'pickup'
   );
   const [editDeliveryAddress, setEditDeliveryAddress] = useState('');
+  const [editDeliveryCharge, setEditDeliveryCharge] = useState(0);
 
   // Edit ingredient sub-modal state (within edit order modal)
   const [editIngredientItemIndex, setEditIngredientItemIndex] = useState<
@@ -953,17 +969,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   >([]);
 
   const activeCombos = useMemo(() => combos.filter((c) => c.active), [combos]);
-  const comboDisplayPrices = useMemo(() => {
-    const prices: Record<string, number> = {};
-    for (const combo of combos) {
-      prices[combo.id] = resolveComboPrice(
-        combo,
-        defaultComboSelectionsFromSlots(combo.slots, products)
-      );
-    }
-    return prices;
-  }, [combos, products]);
-
   // State for sorted combos (for drag and drop)
   const [sortedCombos, setSortedCombos] = useState<Combo[]>([]);
 
@@ -1006,12 +1011,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         setFreeDeliveryThreshold(settings.free_delivery_threshold || 0);
         setHiddenCategories(settings.hidden_categories || []);
         setHideCombos(settings.hide_combos || false);
-        console.log('KDS Settings loaded:', {
-          kdsMode: resolveKdsMode(settings),
-          kdsUrl: settings.kds_url,
-        });
-      } else {
-        console.log('KDS Settings: no settings found in IndexedDB');
       }
     } catch (error) {
       console.error('Error loading settings:', error);
@@ -1121,7 +1120,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   const getProductStock = useCallback(
     (product: Product) => {
       if (product.uses_materia_prima) {
-        if (!productStocksReady) return Number.POSITIVE_INFINITY;
+        if (!productStocksReady) return 0;
         return productStocks[product.id] || 0;
       }
       return product.stock;
@@ -1144,6 +1143,25 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         };
       });
   }, [getProductMateriaPrimaCached, materiaPrima]);
+
+  const comboDisplayPrices = useMemo(() => {
+    const prices: Record<string, number> = {};
+    for (const combo of combos) {
+      const slotProducts = combo.slots.flatMap((slot) =>
+        Array.from({ length: slot.quantity }, () => slot.default_product_id)
+      );
+      const defaults = defaultComboSelectionsFromSlots(combo.slots, products).map(
+        (part, index) => ({
+          ...part,
+          extra: slotProducts[index]
+            ? variableIngredientExtra(defaultVariableIngredients(slotProducts[index]))
+            : 0,
+        })
+      );
+      prices[combo.id] = resolveComboUnitPrice(combo, defaults);
+    }
+    return prices;
+  }, [combos, products, defaultVariableIngredients]);
 
   const productsById = useMemo(
     () => new Map(products.map((product) => [product.id, product])),
@@ -1188,6 +1206,12 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     removedIngredients: string[] = [],
     variableIngredients?: VariableIngredientSelection[]
   ) => {
+    if (checkoutBusyRef.current) return;
+    if (product.uses_materia_prima && !productStocksReady) {
+      toast.error('Todavía se está cargando el stock');
+      return;
+    }
+    const currentCart = cartRef.current;
     const removedKey = [...removedIngredients].sort().join(',');
     const variableKey = variableIngredients
       ? variableIngredients.map((v) => `${v.materia_prima_id}:${v.quantity}`).join(',')
@@ -1196,7 +1220,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
 
     // Find existing item with same product AND same customizations
     const proposedLines = [
-      ...cartStockLines(cart),
+      ...cartStockLines(currentCart),
       {
         productId: product.id,
         quantity: 1,
@@ -1222,6 +1246,16 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       : 0;
 
     setCart((prevCart) => {
+      const nextLines = [
+        ...cartStockLines(prevCart),
+        {
+          productId: product.id,
+          quantity: 1,
+          removedIngredients,
+          variableIngredients,
+        },
+      ];
+      if (!cartCanFulfill(nextLines, posSnapshot)) return prevCart;
       const prevExisting = prevCart.find((item) => {
         const itemRemovedKey = [...item.removedIngredients].sort().join(',');
         const itemVariableKey = item.variableIngredients
@@ -1256,6 +1290,11 @@ export function POSView({ visible = true }: { visible?: boolean }) {
 
   // Handle long-press to open ingredient customization modal (using cache - sync)
   const handleProductLongPress = (product: Product) => {
+    if (checkoutBusyRef.current) return;
+    if (product.uses_materia_prima && productMPCache.size === 0) {
+      toast.error('Todavía se está cargando el stock');
+      return;
+    }
     if (!product.uses_materia_prima) {
       // If product doesn't use materia prima, just add to cart
       addToCart(product);
@@ -1373,13 +1412,23 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     combo: Combo,
     selections: ComboSelection[]
   ) =>
-    resolveComboPrice(
+    resolveComboUnitPrice(
       combo,
       pricePartsFromComboSelections(selections, products)
     ), [products]);
 
+  useEffect(() => {
+    if (!customizingCombo) return;
+    setComboPrice(priceFromComboSelections(customizingCombo, comboSelections));
+  }, [comboSelections, customizingCombo, priceFromComboSelections]);
+
   // Open combo customization modal
   const openComboModal = useCallback((combo: Combo) => {
+    if (checkoutBusyRef.current) return;
+    if (!productStocksReady) {
+      toast.error('Todavía se está cargando el stock');
+      return;
+    }
     setCustomizingCombo(combo);
 
     const slotProducts: Record<string, Product[]> = {};
@@ -1407,7 +1456,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     setComboPrice(priceFromComboSelections(combo, defaults));
 
     setShowComboModal(true);
-  }, [productsById, defaultVariableIngredients, priceFromComboSelections]);
+  }, [productsById, defaultVariableIngredients, priceFromComboSelections, productStocksReady]);
 
   // Update combo selection for a slot
   const updateComboSelection = (
@@ -1613,7 +1662,9 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   };
 
   const updateQuantity = async (cartItemId: string, quantity: number) => {
-    const cartItem = cart.find((item) => item.cartItemId === cartItemId);
+    if (checkoutBusyRef.current) return;
+    const currentCart = cartRef.current;
+    const cartItem = currentCart.find((item) => item.cartItemId === cartItemId);
     if (!cartItem) return;
 
     if (quantity <= 0) {
@@ -1652,7 +1703,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
           }
         }
 
-        const proposedCart = cart.map((item) =>
+        const proposedCart = currentCart.map((item) =>
           item.cartItemId === cartItemId ? { ...item, quantity } : item
         );
         if (!cartCanFulfill(cartStockLines(proposedCart), posSnapshot)) {
@@ -1661,7 +1712,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         }
       }
     } else {
-      const proposedCart = cart.map((item) =>
+      const proposedCart = currentCart.map((item) =>
         item.cartItemId === cartItemId ? { ...item, quantity } : item
       );
       if (!cartCanFulfill(cartStockLines(proposedCart), posSnapshot)) {
@@ -1691,9 +1742,9 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   const currentDeliveryCharge =
     orderType === 'delivery' && !isDeliveryFree ? deliveryChargeAmount : 0;
   const total = cartTotalPesos(cart, currentDeliveryCharge);
-  const totalMinor = withDeliveryMinor(subtotalMinor, currentDeliveryCharge);
+  const cashDue = cashDuePesos(total);
 
-  const changeMinor = amountToMinor(cashReceived) - totalMinor;
+  const changeMinor = amountToMinor(cashReceived) - amountToMinor(cashDue);
   const change = minorToPesosNumber(changeMinor);
 
   const changeBreakdown = useMemo(() => {
@@ -1722,11 +1773,14 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     setBillHistory([]);
   };
 
-  const sendToKDS = async (sale: Sale): Promise<boolean> => {
+  const sendToKDS = async (
+    sale: Sale,
+    automatic = true
+  ): Promise<boolean> => {
     if (kdsMode === 'off') return true;
     try {
       const { sendSaleThroughQueue } = await import('../lib/kdsQueue');
-      const result = await sendSaleThroughQueue(sale.id, fetch, { automatic: true });
+      const result = await sendSaleThroughQueue(sale.id, fetch, { automatic });
       if (result.ok) {
         await fetchKdsOrders();
         return true;
@@ -2029,10 +2083,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
               kdsOrder.sale_number
             );
             if (matchingSale) {
-              await db.put('sales', {
-                ...matchingSale,
-                delivered_at: new Date().toISOString(),
-              });
+              await markSaleDeliveredByNumber(matchingSale.sale_number);
             }
           } catch (error) {
             console.error('Error updating sale delivered_at:', error);
@@ -2105,14 +2156,11 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     const item = order.items[itemIndex];
     if (!item) return;
 
-    const currentRemoved = item.removed_ingredients || [];
-    const newRemoved = currentRemoved.includes(ingredientName)
-      ? currentRemoved.filter((i) => i !== ingredientName)
-      : [...currentRemoved, ingredientName];
-
-    // Update locally first for immediate feedback
-    const newItems = [...order.items];
-    newItems[itemIndex] = { ...item, removed_ingredients: newRemoved };
+    const newItems = applyGroupedIngredientToggle(
+      order.items,
+      itemIndex,
+      ingredientName
+    );
 
     setKdsOrders((prev) =>
       prev.map((o) => (o.id === orderId ? { ...o, items: newItems } : o))
@@ -2126,6 +2174,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
           await db.put('kds_orders', { ...existing, items: newItems });
           notifyLocalKdsChange();
         }
+        await syncQuickKdsEditToSale(order.sale_number, newItems);
       } catch (error) {
         setKdsOrders((prev) => prev.map((o) => (o.id === orderId ? order : o)));
         console.error('Error updating local KDS order ingredients:', error);
@@ -2149,6 +2198,8 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       if (!response.ok) {
         setKdsOrders((prev) => prev.map((o) => (o.id === orderId ? order : o)));
         toast.error('Error al actualizar ingredientes');
+      } else {
+        await syncQuickKdsEditToSale(order.sale_number, newItems);
       }
     } catch (error) {
       setKdsOrders((prev) => prev.map((o) => (o.id === orderId ? order : o)));
@@ -2157,32 +2208,67 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     }
   };
 
+  const syncQuickKdsEditToSale = async (
+    saleNumber: string,
+    items: KDSOrderItem[]
+  ) => {
+    const sale = await db.getByIndex<Sale>('sales', 'sale_number', saleNumber);
+    if (!sale) return;
+    const saleItems = await db.getAllByIndex<SaleItem>('sale_items', 'sale_id', sale.id);
+    for (const saleItem of saleItems) {
+      const match = items.find((item) =>
+        saleItem.line_id
+          ? item.line_id === saleItem.line_id
+          : item.product_name === saleItem.product_name &&
+            (item.combo_instance_id || null) === (saleItem.combo_instance_id || null)
+      );
+      if (!match) continue;
+      await db.put('sale_items', {
+        ...saleItem,
+        removed_ingredients: match.removed_ingredients || [],
+      });
+    }
+  };
+
   // Update KDS order address
   const updateKdsOrderAddress = async (orderId: string, newAddress: string) => {
     const order = kdsOrders.find((o) => o.id === orderId);
     if (!order) return;
 
-    // Update locally first for immediate feedback
-    setKdsOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId ? { ...o, delivery_address: newAddress } : o
-      )
-    );
+    const trimmedAddress = newAddress.trim();
+    if (order.order_type === 'delivery' && !trimmedAddress) {
+      toast.error('La dirección de entrega es obligatoria');
+      return;
+    }
 
     if (kdsMode === 'local') {
       try {
         await db.init();
-        const existing = await db.get<KDSOrder>('kds_orders', orderId);
-        if (existing) {
-          await db.put('kds_orders', { ...existing, delivery_address: newAddress });
-          notifyLocalKdsChange();
-        }
+        const sale = await db.getByIndex<Sale>('sales', 'sale_number', order.sale_number);
+        if (!sale) throw new Error('Venta no encontrada');
+        await updateSaleMeta({
+          saleId: sale.id,
+          deliveryAddress: trimmedAddress,
+          orderType: sale.order_type || 'delivery',
+          kdsOrder: order,
+          writeLocalKds: true,
+          rereadLocalKds: true,
+          preserveKdsSync: true,
+        });
+        setKdsOrders((prev) =>
+          prev.map((o) =>
+            o.id === orderId ? { ...o, delivery_address: trimmedAddress } : o
+          )
+        );
         toast.success('Dirección actualizada');
         setKdsEditingAddress(null);
       } catch (error) {
-        setKdsOrders((prev) => prev.map((o) => (o.id === orderId ? order : o)));
         console.error('Error updating local KDS order address:', error);
-        toast.error('Error al actualizar dirección');
+        toast.error(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Error al actualizar dirección'
+        );
       }
       return;
     }
@@ -2194,21 +2280,36 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          delivery_address: newAddress,
+          delivery_address: trimmedAddress,
         }),
       });
 
       if (!response.ok) {
-        setKdsOrders((prev) => prev.map((o) => (o.id === orderId ? order : o)));
         toast.error('Error al actualizar dirección');
-      } else {
-        toast.success('Dirección actualizada');
-        setKdsEditingAddress(null);
+        return;
       }
+      const sale = await db.getByIndex<Sale>('sales', 'sale_number', order.sale_number);
+      if (sale) {
+        await updateSaleMeta({
+          saleId: sale.id,
+          deliveryAddress: trimmedAddress,
+          orderType: sale.order_type || 'delivery',
+        });
+      }
+      setKdsOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId ? { ...o, delivery_address: trimmedAddress } : o
+        )
+      );
+      toast.success('Dirección actualizada');
+      setKdsEditingAddress(null);
     } catch (error) {
-      setKdsOrders((prev) => prev.map((o) => (o.id === orderId ? order : o)));
       console.error('Error updating KDS order address:', error);
-      toast.error('Error al actualizar dirección');
+      toast.error(
+        error instanceof Error && error.message
+          ? error.message
+          : 'Error al actualizar dirección'
+      );
     }
   };
 
@@ -2241,6 +2342,12 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       setEditCustomerName(order.customer_name || '');
       setEditOrderType(order.order_type || 'pickup');
       setEditDeliveryAddress(order.delivery_address || '');
+      const sale = await db.getByIndex<Sale>(
+        'sales',
+        'sale_number',
+        order.sale_number
+      );
+      setEditDeliveryCharge(sale?.delivery_charge || 0);
 
       // Open edit modal
       setShowEditModal(true);
@@ -2259,17 +2366,70 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     setEditCustomerName('');
     setEditOrderType('pickup');
     setEditDeliveryAddress('');
+    setEditDeliveryCharge(0);
   };
 
   const updateEditItemQuantity = (index: number, delta: number) => {
     setEditModalItems((prev) => {
+      const current = prev[index];
+      if (!current) return prev;
+      if (current.combo_instance_id || current.combo_name) {
+        if (delta >= 0) return prev;
+        const instance = current.combo_instance_id;
+        if (instance) {
+          return prev.filter((item) => item.combo_instance_id !== instance);
+        }
+        let start = index;
+        let end = index;
+        if (current.combo_slot_index === undefined) {
+          while (
+            start > 0 &&
+            prev[start - 1].combo_name === current.combo_name &&
+            !prev[start - 1].combo_instance_id
+          ) {
+            start -= 1;
+          }
+          while (
+            end < prev.length - 1 &&
+            prev[end + 1].combo_name === current.combo_name &&
+            !prev[end + 1].combo_instance_id
+          ) {
+            end += 1;
+          }
+        } else {
+          while (start > 0) {
+            const previous = prev[start - 1];
+            const here = prev[start];
+            if (
+              previous.combo_instance_id ||
+              previous.combo_name !== current.combo_name ||
+              (previous.combo_slot_index ?? 0) >= (here.combo_slot_index ?? 0)
+            ) {
+              break;
+            }
+            start -= 1;
+          }
+          while (end < prev.length - 1) {
+            const next = prev[end + 1];
+            const here = prev[end];
+            if (
+              next.combo_instance_id ||
+              next.combo_name !== current.combo_name ||
+              (next.combo_slot_index ?? 0) <= (here.combo_slot_index ?? 0)
+            ) {
+              break;
+            }
+            end += 1;
+          }
+        }
+        return prev.filter((_, itemIndex) => itemIndex < start || itemIndex > end);
+      }
       const newItems = [...prev];
-      const newQty = newItems[index].quantity + delta;
+      const newQty = current.quantity + delta;
       if (newQty < 1) {
-        // Remove item if quantity goes below 1
         newItems.splice(index, 1);
       } else {
-        newItems[index] = { ...newItems[index], quantity: newQty };
+        newItems[index] = { ...current, quantity: newQty };
       }
       return newItems;
     });
@@ -2278,6 +2438,10 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   const saveOrderEdit = async () => {
     if (!editingKdsOrder) return;
     if (editScheduledTime && !isValidScheduledTime(editScheduledTime)) return;
+    if (editOrderType === 'delivery' && !editDeliveryAddress.trim()) {
+      toast.error('La dirección de entrega es obligatoria');
+      return;
+    }
 
     try {
       await db.init();
@@ -2328,23 +2492,10 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       const kdsItemsForSave =
         plan.kind === 'metadata' ? persistedKdsItems : editModalItems;
       const nextItems = plan.kind === 'items' ? plan.items : [];
-      const comboPrices = new Map<string, number>();
-      let standalone = 0;
-      for (const item of nextItems) {
-        if (item.combo_instance_id && item.combo_unit_price !== undefined) {
-          if (!comboPrices.has(item.combo_instance_id)) {
-            comboPrices.set(item.combo_instance_id, item.combo_unit_price);
-          }
-        } else {
-          standalone += item.product_price * item.quantity;
-        }
-      }
       const editedTotal =
         plan.kind === 'metadata'
           ? keptTotal
-          : standalone +
-            [...comboPrices.values()].reduce((sum, price) => sum + price, 0) +
-            (sale.delivery_charge || 0);
+          : editSaleTotal(nextItems, sale.delivery_charge || 0);
 
       const kdsOrder: KDSOrder = {
         ...editingKdsOrder,
@@ -2558,19 +2709,23 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   };
 
   const completeSale = async () => {
-    if (cart.length === 0) return;
+    if (checkoutBusyRef.current || cartRef.current.length === 0) return;
+    checkoutBusyRef.current = true;
 
     if (paymentMethod === 'cash') {
-      if (cashReceived < total) return;
+      if (cashReceived < cashDuePesos(total)) {
+        checkoutBusyRef.current = false;
+        return;
+      }
       if (change > 0 && !changeBreakdown) {
         toast.error(
           'No se puede dar cambio exacto con los billetes disponibles'
         );
+        checkoutBusyRef.current = false;
         return;
       }
     }
 
-    checkoutBusyRef.current = true;
     setProcessing(true);
     try {
       let skipMateriaPrimaDeduction = false;
@@ -2690,7 +2845,8 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       });
       checkoutAttemptRef.current = null;
 
-      setCart([]);
+      const soldIds = new Set(cart.map((item) => item.cartItemId));
+      setCart((prev) => prev.filter((item) => !soldIds.has(item.cartItemId)));
       setCashReceived(0);
       setShowPayment(false);
       setPaymentMethod('cash');
@@ -2713,7 +2869,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         if (!sentToKds) {
           setKdsSendFailed(true);
           kdsRetryRef.current = async () => {
-            const retried = await sendToKDS(saleData);
+            const retried = await sendToKDS(saleData, false);
             if (retried) {
               setKdsSendFailed(false);
               kdsRetryRef.current = null;
@@ -2743,20 +2899,21 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     } catch (error) {
       console.error('Error completing sale:', error);
       toast.error(
-        error instanceof Error && error.message === 'Hay una importación en curso'
+        error instanceof Error && error.message
           ? error.message
           : 'Error al completar la venta'
       );
     } finally {
       checkoutBusyRef.current = false;
       setProcessing(false);
-      refreshCatalogIfChanged();
+      catalogEpochSeen.current = readCatalogEpoch();
+      catalogStampSeen.current = readCatalogStamp();
     }
   };
 
   // Send order without payment
   const sendUnpaid = async () => {
-    if (cart.length === 0) return;
+    if (checkoutBusyRef.current || cartRef.current.length === 0) return;
     checkoutBusyRef.current = true;
 
     setProcessing(true);
@@ -2870,7 +3027,8 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       });
       checkoutAttemptRef.current = null;
 
-      setCart([]);
+      const soldIds = new Set(cart.map((item) => item.cartItemId));
+      setCart((prev) => prev.filter((item) => !soldIds.has(item.cartItemId)));
       setCashReceived(0);
       setShowPayment(false);
       setPaymentMethod('cash');
@@ -2890,6 +3048,16 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       void sendToKDS(saleData).then((sentToKds) => {
         if (!sentToKds) {
           setKdsSendFailed(true);
+          kdsRetryRef.current = async () => {
+            const retried = await sendToKDS(saleData, false);
+            if (retried) {
+              setKdsSendFailed(false);
+              kdsRetryRef.current = null;
+              toast.success('El pedido llegó a cocina');
+            } else {
+              toast.error('El pedido no llegó a cocina');
+            }
+          };
           toast.error('El pedido se guardó. El envío a cocina sigue en cola.');
         } else {
           setKdsSendFailed(false);
@@ -2903,14 +3071,15 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     } catch (error) {
       console.error('Error sending unpaid order:', error);
       toast.error(
-        error instanceof Error && error.message === 'Hay una importación en curso'
+        error instanceof Error && error.message
           ? error.message
           : 'Error al enviar el pedido'
       );
     } finally {
       checkoutBusyRef.current = false;
       setProcessing(false);
-      refreshCatalogIfChanged();
+      catalogEpochSeen.current = readCatalogEpoch();
+      catalogStampSeen.current = readCatalogStamp();
     }
   };
 
@@ -2927,7 +3096,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     const sale = kdsUnpaidSales[kdsMarkingPaid];
     if (!sale) return 0;
     return minorToPesosNumber(
-      amountToMinor(kdsMarkCashReceived) - amountToMinor(sale.total_amount)
+      amountToMinor(kdsMarkCashReceived) - amountToMinor(cashDuePesos(sale.total_amount))
     );
   }, [kdsMarkingPaid, kdsMarkCashReceived, kdsUnpaidSales]);
 
@@ -2973,7 +3142,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     const sale = kdsUnpaidSales[kdsMarkingPaid];
     if (!sale) return false;
     if (kdsMarkPaymentMethod !== 'cash') return true;
-    if (kdsMarkCashReceived < sale.total_amount) return false;
+    if (kdsMarkCashReceived < cashDuePesos(sale.total_amount)) return false;
     if (kdsMarkChange > 0 && !kdsMarkChangeBreakdown) return false;
     return true;
   };
@@ -3051,7 +3220,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     )
       return true;
     if (paymentMethod === 'cash') {
-      if (cashReceived < total) return false;
+      if (cashReceived < cashDue) return false;
       if (change > 0 && !changeBreakdown) return false;
       return true;
     }
@@ -3244,8 +3413,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     // we no longer use global events for lock/save
   }, [loadSettings, loadNextSaleNumber]);
 
-  const catalogEpochSeen = useRef(readCatalogEpoch());
-  const catalogStampSeen = useRef(readCatalogStamp());
   const posVisitReady = useRef(false);
   const refreshCatalogIfChanged = useCallback(() => {
     const currentEpoch = readCatalogEpoch();
@@ -3369,46 +3536,25 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       const stockCounts: Record<string, number> = {};
 
       for (const combo of activeCombos) {
-        let comboHasStock = true;
-        let minSlotStock = Infinity;
-
-        // Check each slot - a combo is out of stock if any slot has no available products
-        for (const slot of combo.slots) {
-          // Get products for this slot (use product_ids for both dynamic and fixed slots)
-          const slotProductIds = slot.product_ids || [];
-
-          let slotHasAvailableProduct = false;
-          let slotUnits = 0;
-          for (const productId of slotProductIds) {
-            const product = products.find((p) => p.id === productId);
-            if (!product || !product.active) continue;
-
-            const stock = product.uses_materia_prima
-              ? productStocksReady
-                ? productStocks[productId] || 0
-                : Number.POSITIVE_INFINITY
-              : product.stock;
-
-            if (stock > 0) {
-              slotHasAvailableProduct = true;
-            }
-            slotUnits += stock;
-          }
-
-          const slotAvailable = Math.floor(slotUnits / (slot.quantity || 1));
-          if (slotAvailable < minSlotStock) {
-            minSlotStock = slotAvailable;
-          }
-
-          // If no product has stock in this slot, combo is out of stock
-          if (!slotHasAvailableProduct && slotProductIds.length > 0) {
-            comboHasStock = false;
-            break;
-          }
+        if (!productStocksReady) {
+          stockStatus[combo.id] = false;
+          stockCounts[combo.id] = 0;
+          continue;
         }
-
-        stockStatus[combo.id] = comboHasStock;
-        stockCounts[combo.id] = comboHasStock && minSlotStock !== Infinity ? minSlotStock : 0;
+        const defaults = combo.slots.flatMap((slot) =>
+          Array.from({ length: slot.quantity }, () => ({
+            productId: slot.default_product_id,
+            quantity: 1,
+            variableIngredients: defaultVariableIngredients(slot.default_product_id),
+          }))
+        );
+        const units = countFulfillableCopies(
+          defaults,
+          cartStockLines(cart),
+          posSnapshot
+        );
+        stockStatus[combo.id] = units > 0;
+        stockCounts[combo.id] = units;
       }
 
       setComboStockStatus(stockStatus);
@@ -3416,10 +3562,11 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     };
 
     calculateComboStock();
-  }, [activeCombos, products, productStocks, productStocksReady]);
+  }, [activeCombos, cart, cartStockLines, products, productStocks, productStocksReady, defaultVariableIngredients, posSnapshot]);
 
   // Keep the KDS order count current while the POS is open
   useEffect(() => {
+    if (!visible) return;
     if (kdsMode === 'off') {
       kdsWatchingRef.current = false;
       setKdsOrders([]);
@@ -3462,7 +3609,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         void fetchKdsOrders();
       }, 10000);
     } else if (kdsMode === 'local') {
-      kdsPollingRef.current = setInterval(fetchKdsOrders, 3000);
+      kdsPollingRef.current = setInterval(fetchKdsOrders, 15000);
       void pruneCompletedLocalKdsOrders();
     }
 
@@ -3490,7 +3637,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       stopQueueNotice?.();
       stopLocalNotice?.();
     };
-  }, [kdsMode, fetchKdsOrders, connectKdsWebSocket]);
+  }, [visible, kdsMode, fetchKdsOrders, connectKdsWebSocket]);
 
   useEffect(() => {
     setPosBusyState({
@@ -3782,7 +3929,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
 
         <div
           className={`shadow-xl p-6 flex flex-col transition-all duration-300 ${
-            showPayment ? 'w-[600px]' : 'w-96'
+            showPayment ? 'w-full max-w-[600px] sm:w-[min(600px,46%)]' : 'w-96'
           }`}
           style={{ backgroundColor: 'var(--color-background-secondary)' }}
         >
@@ -4066,6 +4213,15 @@ export function POSView({ visible = true }: { visible?: boolean }) {
                     {formatPrice(total)}
                   </span>
                 </div>
+                {paymentMethod === 'cash' && cashDue !== total && (
+                  <div
+                    className='flex justify-between text-sm mb-3'
+                    style={{ color: 'var(--color-text)' }}
+                  >
+                    <span>A cobrar en efectivo:</span>
+                    <span className='font-bold'>{formatPrice(cashDue)}</span>
+                  </div>
+                )}
                 {/* Payment methods inside payment column */}
                 <div className='mb-4'>
                   <div
@@ -4751,18 +4907,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
                           const isPapasFritas = (item: KDSOrderItem) =>
                             item.category?.toLowerCase() === 'papas fritas';
 
-                          // Helper to detect combo size (products per combo instance)
-                          const detectComboSize = (items: KDSOrderItem[]) => {
-                            if (items.length <= 1) return items.length;
-                            const firstProductName = items[0].product_name;
-                            for (let i = 1; i < items.length; i++) {
-                              if (items[i].product_name === firstProductName) {
-                                return i;
-                              }
-                            }
-                            return items.length;
-                          };
-
                           // Helper to get signature for a combo instance
                           const getComboInstanceSignature = (
                             items: KDSOrderItem[]
@@ -4803,63 +4947,12 @@ export function POSView({ visible = true }: { visible?: boolean }) {
                           };
                           const processedCombos: ProcessedCombo[] = [];
 
-                          // Track original indices for combo items
-                          let comboItemIndex = 0;
-                          const comboItemIndices: number[] = [];
-                          order.items.forEach((item, idx) => {
-                            if (item.combo_name) {
-                              comboItemIndices.push(idx);
-                            }
-                          });
-
                           Object.entries(comboGroups).forEach(
-                            ([comboName, allItems]) => {
-                              const instances: {
-                                item: KDSOrderItem;
-                                originalIndex: number;
-                              }[][] = [];
-
-                              if (allItems.some((item) => item.combo_instance_id)) {
-                                const byInstance = new Map<
-                                  string,
-                                  KDSOrderItem[]
-                                >();
-                                for (const item of allItems) {
-                                  const key =
-                                    item.combo_instance_id || item.line_id || item.product_name;
-                                  const list = byInstance.get(key) || [];
-                                  list.push(item);
-                                  byInstance.set(key, list);
-                                }
-                                for (const instanceItems of byInstance.values()) {
-                                  instances.push(
-                                    instanceItems.map((item) => ({
-                                      item,
-                                      originalIndex: order.items.indexOf(item),
-                                    }))
-                                  );
-                                }
-                                comboItemIndex += allItems.length;
-                              } else {
-                              const comboSize = detectComboSize(allItems);
-
-                              // Split items into individual combo instances
-                              for (
-                                let i = 0;
-                                i < allItems.length;
-                                i += comboSize
-                              ) {
-                                const instanceItems = allItems
-                                  .slice(i, i + comboSize)
-                                  .map((item, j) => ({
-                                    item,
-                                    originalIndex:
-                                      comboItemIndices[comboItemIndex + i + j],
-                                  }));
-                                instances.push(instanceItems);
-                              }
-                              comboItemIndex += allItems.length;
-                              }
+                            ([comboName]) => {
+                              const instances = kdsComboInstances(
+                                order.items,
+                                comboName
+                              );
 
                               // Group identical instances
                               const instanceMap = new Map<
@@ -5441,6 +5534,18 @@ export function POSView({ visible = true }: { visible?: boolean }) {
                 >
                   {formatPrice(kdsUnpaidSales[kdsMarkingPaid].total_amount)}
                 </div>
+                {cashDuePesos(kdsUnpaidSales[kdsMarkingPaid].total_amount) !==
+                  kdsUnpaidSales[kdsMarkingPaid].total_amount && (
+                  <div
+                    className='text-sm font-semibold'
+                    style={{ color: 'var(--color-text)' }}
+                  >
+                    A cobrar:{' '}
+                    {formatPrice(
+                      cashDuePesos(kdsUnpaidSales[kdsMarkingPaid].total_amount)
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Payment Method Selector */}
@@ -5581,7 +5686,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
                   </div>
 
                   {kdsMarkCashReceived >=
-                    kdsUnpaidSales[kdsMarkingPaid].total_amount && (
+                    cashDuePesos(kdsUnpaidSales[kdsMarkingPaid].total_amount) && (
                     <div
                       className='p-3 rounded-lg'
                       style={{
@@ -6553,12 +6658,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
                   className='text-2xl font-bold'
                   style={{ color: 'var(--color-primary)' }}
                 >
-                  {formatPrice(
-                    editModalItems.reduce(
-                      (sum, item) => sum + item.product_price * item.quantity,
-                      0
-                    )
-                  )}
+                  {formatPrice(editSaleTotal(editModalItems, editDeliveryCharge))}
                 </span>
               </div>
               <div className='flex gap-3'>

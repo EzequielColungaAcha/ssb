@@ -108,21 +108,66 @@ async function inspect(name) {
   }
 }
 
+function ensureIndex(store, name, keyPath, unique) {
+  if (!store.indexNames.contains(name)) {
+    store.createIndex(name, keyPath, { unique: Boolean(unique) });
+  }
+}
+
+function ensureBusinessStores(database, transaction) {
+  const store = (name, keyPath = 'id') => {
+    if (!database.objectStoreNames.contains(name)) {
+      return database.createObjectStore(name, { keyPath });
+    }
+    return transaction.objectStore(name);
+  };
+  const products = store('products');
+  ensureIndex(products, 'category', 'category');
+  ensureIndex(products, 'name', 'name');
+  const sales = store('sales');
+  ensureIndex(sales, 'completed_at', 'completed_at');
+  ensureIndex(sales, 'sale_number', 'sale_number', true);
+  ensureIndex(sales, 'checkout_id', 'checkout_id', true);
+  ensureIndex(sales, 'kds_sync', 'kds_sync');
+  const saleItems = store('sale_items');
+  ensureIndex(saleItems, 'sale_id', 'sale_id');
+  const drawer = store('cash_drawer');
+  ensureIndex(drawer, 'denomination', 'denomination', true);
+  const movements = store('cash_movements');
+  ensureIndex(movements, 'created_at', 'created_at');
+  ensureIndex(movements, 'sale_id', 'sale_id');
+  store('logo_config');
+  const materiaPrima = store('materia_prima');
+  ensureIndex(materiaPrima, 'name', 'name');
+  const links = store('product_materia_prima');
+  ensureIndex(links, 'product_id', 'product_id');
+  ensureIndex(links, 'materia_prima_id', 'materia_prima_id');
+  store('app_settings');
+  const combos = store('combos');
+  ensureIndex(combos, 'name', 'name');
+  ensureIndex(combos, 'active', 'active');
+  const kds = store('kds_orders');
+  ensureIndex(kds, 'status', 'status');
+  ensureIndex(kds, 'created_at', 'created_at');
+  ensureIndex(kds, 'sale_number', 'sale_number');
+  const history = store('price_history');
+  ensureIndex(history, 'entity_id', 'entity_id');
+  ensureIndex(history, 'entity_type', 'entity_type');
+}
+
 async function migrateBusiness(name) {
   if (!isBusinessDb(name)) {
     throw new Error('Solo se migra una base de negocio elegida');
   }
+  const listed = await indexedDB.databases();
+  if (!listed.some((row) => row.name === name)) {
+    throw new Error('Esa base no existe');
+  }
   const db = await new Promise((resolve, reject) => {
     const request = indexedDB.open(name, 12);
     request.onupgradeneeded = () => {
-      const opened = request.result;
-      const tx = request.transaction;
-      if (!tx) return;
-      if (!opened.objectStoreNames.contains('sales')) return;
-      const sales = tx.objectStore('sales');
-      if (!sales.indexNames.contains('kds_sync')) {
-        sales.createIndex('kds_sync', 'kds_sync');
-      }
+      if (!request.transaction) return;
+      ensureBusinessStores(request.result, request.transaction);
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);

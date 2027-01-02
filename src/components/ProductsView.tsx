@@ -57,6 +57,7 @@ export function ProductsView() {
     getProductMateriaPrima,
     getProductMateriaPrimaCached,
     productMPCache,
+    refreshCache,
   } = useMateriaPrima();
   const [productStocks, setProductStocks] = useState<Record<string, number>>(
     {}
@@ -66,6 +67,7 @@ export function ProductsView() {
   >({});
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [openedStock, setOpenedStock] = useState<string | null>(null);
   const [formData, setFormData] = useState(emptyProductForm);
   const [materiaPrimaItems, setMateriaPrimaItems] = useState<
     Array<{
@@ -263,7 +265,7 @@ export function ProductsView() {
           price_type: priceType,
           markup_percent: priceType === 'markup' ? parsedMarkup : undefined,
           production_cost: usesMateriaPrima ? liveCost : productionCost,
-          stock: usesMateriaPrima ? 0 : parseInt(formData.stock || '0'),
+          stock: usesMateriaPrima ? 0 : parseInt(formData.stock || '0', 10),
           category: formData.category,
           active: formData.active,
           uses_materia_prima: usesMateriaPrima,
@@ -277,8 +279,17 @@ export function ProductsView() {
           usesMateriaPrima && priceType === 'markup'
             ? priceFromMarkup(liveCost, parsedMarkup)
             : salePrice,
+        stockEdit:
+          existing && !usesMateriaPrima && openedStock !== null
+            ? {
+                openedStock: parseInt(openedStock || '0', 10),
+                editedStock: parseInt(formData.stock || '0', 10),
+                edited: formData.stock !== openedStock,
+              }
+            : undefined,
       });
       await refreshProducts();
+      await refreshCache();
 
       setFormData(emptyProductForm);
       setMateriaPrimaItems([]);
@@ -296,6 +307,7 @@ export function ProductsView() {
   };
 
   const handleEdit = async (product: Product) => {
+    setOpenedStock(product.stock.toString());
     setFormData({
       name: product.name,
       description: product.description || '',
@@ -385,6 +397,7 @@ export function ProductsView() {
         recipe,
       });
       await refreshProducts();
+      await refreshCache();
 
       toast.success('Producto duplicado exitosamente');
     } catch (error) {
@@ -1355,6 +1368,7 @@ export function ProductsView() {
                   </label>
                   <input
                     type='number'
+                    min='0'
                     required
                     value={formData.stock}
                     onChange={(e) =>

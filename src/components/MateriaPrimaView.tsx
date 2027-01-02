@@ -20,6 +20,7 @@ export function MateriaPrimaView() {
   } = useMateriaPrima();
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [openedStock, setOpenedStock] = useState<string | null>(null);
   const [formData, setFormData] = useState({
     name: '',
     unit: 'units' as 'units' | 'kg',
@@ -47,12 +48,26 @@ export function MateriaPrimaView() {
 
     try {
       if (editingId) {
-        await updateMateriaPrima(editingId, {
-          name: formData.name,
-          unit: formData.unit,
-          stock: parseFloat(formData.stock),
-          cost_per_unit: parseFloat(formData.cost_per_unit),
-        } as Partial<MateriaPrima>);
+        const editedStock = parseFloat(formData.stock);
+        if (editedStock < 0 || parseFloat(formData.cost_per_unit) < 0) {
+          toast.error('El stock y el costo no pueden ser negativos');
+          return;
+        }
+        await updateMateriaPrima(
+          editingId,
+          {
+            name: formData.name,
+            unit: formData.unit,
+            cost_per_unit: parseFloat(formData.cost_per_unit),
+          } as Partial<MateriaPrima>,
+          openedStock !== null
+            ? {
+                openedStock: parseFloat(openedStock),
+                editedStock,
+                edited: formData.stock !== openedStock,
+              }
+            : undefined
+        );
       } else {
         await addMateriaPrima({
           name: formData.name,
@@ -89,6 +104,7 @@ export function MateriaPrimaView() {
       cost_per_unit: mp.cost_per_unit.toString(),
     });
     setEditingId(mp.id);
+    setOpenedStock(mp.stock.toString());
     setShowForm(true);
   };
 
@@ -276,6 +292,7 @@ export function MateriaPrimaView() {
                   <input
                     type='number'
                     step='0.001'
+                    min='0'
                     required
                     value={formData.stock}
                     onChange={(e) =>
@@ -300,6 +317,7 @@ export function MateriaPrimaView() {
                   <input
                     type='number'
                     step='0.01'
+                    min='0'
                     required
                     value={formData.cost_per_unit}
                     onChange={(e) =>

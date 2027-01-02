@@ -1,3 +1,5 @@
+import { amountToMinor, minorToPesosNumber } from './money';
+
 export type DiscountType = 'percentage' | 'fixed';
 
 export function isValidMarkup(markupPercent: number): boolean {
@@ -51,6 +53,19 @@ export interface ProductPriceParts {
   price: number;
   production_cost: number;
   quantity: number;
+  extra?: number;
+}
+
+export function variableIngredientExtra(
+  ingredients?: Array<{ quantity: number; unit_price?: number; price_per_unit?: number }>
+): number {
+  let extraMinor = 0;
+  for (const ingredient of ingredients || []) {
+    const unit = ingredient.unit_price ?? ingredient.price_per_unit ?? 0;
+    if (!Number.isFinite(unit) || !Number.isFinite(ingredient.quantity)) continue;
+    extraMinor += amountToMinor(unit) * ingredient.quantity;
+  }
+  return minorToPesosNumber(extraMinor);
 }
 
 export function isCalculatedFixedDiscount(
@@ -65,13 +80,54 @@ export function isPositiveFiniteRoundedPrice(price: number): boolean {
   return Number.isFinite(rounded) && rounded > 0;
 }
 
-/** Solo combos calculated con descuento fijo exigen precio final redondeado, finito y positivo. */
+export function isPositiveCatalogPrice(price: number): boolean {
+  if (!Number.isFinite(price)) return false;
+  try {
+    return amountToMinor(price) > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Un combo de precio fijo exige un precio mayor que 0. Un calculated con descuento fijo también. */
 export function calculatedFixedComboPriceIsSellable(
   combo: ComboPricingInput,
   selections: ProductPriceParts[]
 ): boolean {
+  if (combo.price_type === 'fixed') {
+    return isPositiveCatalogPrice(combo.fixed_price || 0);
+  }
   if (!isCalculatedFixedDiscount(combo)) return true;
-  return isPositiveFiniteRoundedPrice(resolveComboPrice(combo, selections));
+  return isPositiveCatalogPrice(resolveComboUnitPrice(combo, selections));
+}
+
+function extrasMinor(selections: ProductPriceParts[]): number {
+  let total = 0;
+  for (const selection of selections) {
+    total += amountToMinor(selection.extra || 0) * selection.quantity;
+  }
+  return total;
+}
+
+/**
+ * Precio cobrado de un combo, con extras de ingredientes variables.
+ * El extra no entra al markup ni recibe el descuento del calculado.
+ * El calculado no redondea la base a peso antes de sumar el extra.
+ */
+export function resolveComboUnitPrice(
+  combo: ComboPricingInput,
+  selections: ProductPriceParts[]
+): number {
+  const extra = extrasMinor(selections);
+  if (combo.price_type === 'fixed') {
+    return minorToPesosNumber(amountToMinor(combo.fixed_price || 0) + extra);
+  }
+  if (combo.price_type === 'markup') {
+    return minorToPesosNumber(amountToMinor(resolveComboPrice(combo, selections)) + extra);
+  }
+  const totalPrice = selections.reduce((sum, selection) => sum + selection.price * selection.quantity, 0);
+  const discounted = applyDiscount(totalPrice, combo.discount_type, combo.discount_value);
+  return minorToPesosNumber(amountToMinor(discounted) + extra);
 }
 
 export function resolveComboPrice(
@@ -98,13 +154,17 @@ export function resolveComboPrice(
   }
 
   const totalPrice = selections.reduce((sum, s) => sum + s.price * s.quantity, 0);
-  return Math.round(
-    applyDiscount(totalPrice, combo.discount_type, combo.discount_value)
+  return minorToPesosNumber(
+    amountToMinor(applyDiscount(totalPrice, combo.discount_type, combo.discount_value))
   );
 }
 
 export function pricePartsFromComboSelections(
-  selections: Array<{ productId: string; productPrice: number }>,
+  selections: Array<{
+    productId: string;
+    productPrice: number;
+    variableIngredients?: Array<{ quantity: number; unit_price?: number }>;
+  }>,
   products: Array<{ id: string; production_cost: number }>
 ): ProductPriceParts[] {
   const byId = new Map(products.map((product) => [product.id, product]));
@@ -112,6 +172,7 @@ export function pricePartsFromComboSelections(
     price: selection.productPrice,
     production_cost: byId.get(selection.productId)?.production_cost || 0,
     quantity: 1,
+    extra: variableIngredientExtra(selection.variableIngredients),
   }));
 }
 

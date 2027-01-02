@@ -340,7 +340,7 @@ describe('review 2 kitchen recovery and drain', () => {
       return original(store, id);
     }) as typeof db.get;
     try {
-      const page = await queryCashMovementsPage(100);
+      const page = await queryCashMovementsPage({ pageSize: 100 });
       assert.equal(page.saleNumbers['sale-1'], '1');
       assert.equal(page.saleNumbers['sale-3'], '3');
       assert.equal(gets, 0);

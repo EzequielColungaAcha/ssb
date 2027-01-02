@@ -1,6 +1,7 @@
 import type { Product, Sale, SaleItem } from './indexeddb';
 import { amountToMinor, minorToPesosNumber } from './money';
 import { comboSharePesos } from './comboShare';
+import { groupComboItems } from './comboGroups';
 
 export interface ProductSalesRow {
   product_id: string;
@@ -36,10 +37,6 @@ function itemMatchesFilters(
   if (categoryFilter === 'all') return true;
   const category = itemCategory(item, products);
   return category === categoryFilter;
-}
-
-function comboInstanceKey(item: SaleItem): string {
-  return item.combo_instance_id || item.id;
 }
 
 export function attributableSaleRevenue(input: {
@@ -125,17 +122,14 @@ export function calculateFilteredMetrics(input: {
 
   for (const sale of filteredSales) {
     const saleItems = itemsBySale.get(sale.id) || [];
-    const comboGroups = new Map<string, SaleItem[]>();
+    const comboGroups = groupComboItems(saleItems);
+    const comboLineIds = new Set(
+      [...comboGroups.values()].flatMap((group) => group.map((item) => item.id))
+    );
     let saleMinor = 0;
 
     for (const item of saleItems) {
-      if (item.combo_name || item.combo_instance_id) {
-        const key = comboInstanceKey(item);
-        const list = comboGroups.get(key) || [];
-        list.push(item);
-        comboGroups.set(key, list);
-        continue;
-      }
+      if (comboLineIds.has(item.id)) continue;
 
       if (
         !itemMatchesFilters(

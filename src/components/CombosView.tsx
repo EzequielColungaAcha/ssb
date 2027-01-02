@@ -15,6 +15,7 @@ import {
   priceFromMarkup,
   resolveComboPrice,
 } from '../lib/pricing';
+import { roundCatalogPesos } from '../lib/money';
 import {
   applyPriceTypeChange,
   keepLegacyPercentageDiscount,
@@ -119,6 +120,14 @@ export function CombosView() {
       convertToFixedAmount
     );
 
+    if (formData.price_type === 'fixed') {
+      const fixed = Number(formData.fixed_price);
+      if (!Number.isFinite(fixed) || fixed <= 0) {
+        toast.error('El precio fijo del combo debe ser mayor a 0');
+        return;
+      }
+    }
+
     let calculatedAmount = 0;
     if (formData.price_type === 'calculated' && !keepLegacyPercentage) {
       const rawAmount = formData.discount_value.trim();
@@ -183,7 +192,7 @@ export function CombosView() {
               }
             : {
                 price_type: 'fixed' as const,
-                fixed_price: parseFloat(formData.fixed_price),
+                fixed_price: roundCatalogPesos(parseFloat(formData.fixed_price)),
                 markup_percent: undefined,
                 discount_type: undefined,
                 discount_value: undefined,
