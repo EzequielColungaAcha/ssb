@@ -36,6 +36,7 @@ interface ProductDossierProps {
   products: Product[];
   materiaPrima: MateriaPrima[];
   sales: Sale[];
+  saleItems?: SaleItem[];
   dateFilter: string;
   startDate: string;
   endDate: string;
@@ -53,7 +54,7 @@ interface Bucket {
 function inRange(date: Date, range: DateRange | null) {
   if (!range) return true;
   const time = date.getTime();
-  return time >= range.start.getTime() && time <= range.end.getTime();
+  return time >= range.start.getTime() && time < range.end.getTime();
 }
 
 function bucketOf(
@@ -82,6 +83,7 @@ export function ProductDossier({
   products,
   materiaPrima,
   sales,
+  saleItems: sharedSaleItems,
   dateFilter,
   startDate,
   endDate,
@@ -100,11 +102,14 @@ export function ProductDossier({
   const [combos, setCombos] = useState<Combo[]>([]);
 
   useEffect(() => {
+    if (!productId) return;
     let cancelled = false;
     const load = async () => {
       await db.init();
       const [items, rows, productLinks, comboRows] = await Promise.all([
-        db.getAll<SaleItem>('sale_items'),
+        sharedSaleItems
+          ? Promise.resolve(sharedSaleItems)
+          : db.getAll<SaleItem>('sale_items'),
         db.hasStore('price_history')
           ? db.getAll<PriceHistoryEntry>('price_history')
           : Promise.resolve([]),
@@ -121,7 +126,7 @@ export function ProductDossier({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [productId, sharedSaleItems]);
 
   const range = resolveDateRange({
     dateFilter,

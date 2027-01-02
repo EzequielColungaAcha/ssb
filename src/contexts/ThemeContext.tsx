@@ -13,7 +13,10 @@ interface ThemeContextType {
   theme: 'light' | 'dark';
   toggleTheme: () => void;
   themeConfig: ThemeConfig;
-  updateThemeConfig: (config: ThemeConfig) => Promise<void>;
+  updateThemeConfig: (
+    config: ThemeConfig,
+    options?: { syncKds?: boolean }
+  ) => Promise<void>;
   applyTheme: () => void;
   syncThemeToKDS: (
     configOverride?: ThemeConfig,
@@ -207,7 +210,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     }
   }, [theme, isLoaded, syncThemeToKDS]);
 
-  const updateThemeConfig = async (config: ThemeConfig) => {
+  const updateThemeConfig = async (
+    config: ThemeConfig,
+    options?: { syncKds?: boolean }
+  ) => {
     try {
       await db.init();
       const existing = await db.getAll<LogoConfig>('logo_config');
@@ -229,8 +235,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       setThemeConfig(config);
       applyTheme(config);
 
-      // Sync updated theme colors to KDS immediately with explicit config/mode
-      await syncThemeToKDS(config, theme);
+      if (options?.syncKds !== false) {
+        await syncThemeToKDS(config, theme);
+      }
     } catch (error) {
       console.error('Failed to update theme config:', error);
       throw error;

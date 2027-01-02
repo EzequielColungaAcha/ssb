@@ -177,6 +177,9 @@ export function MetricsView() {
   const { products } = useProducts();
   const { materiaPrima } = useMateriaPrima();
   const metricsGeneration = React.useRef(0);
+  const saleItemsCache = React.useRef<SaleItem[] | null>(null);
+  const saleItemsLoad = React.useRef<Promise<SaleItem[]> | null>(null);
+  const salesCacheKey = React.useRef('');
 
   const [topProducts, setTopProducts] = useState<ProductSales[]>([]);
   const [allSoldProducts, setAllSoldProducts] = useState<ProductSales[]>([]);
@@ -207,27 +210,26 @@ export function MetricsView() {
 
       return salesToFilter.filter((sale) => {
         const saleDate = new Date(sale.completed_at);
-        return saleDate >= range.start && saleDate <= range.end;
+        return saleDate >= range.start && saleDate < range.end;
       });
     },
     [dateFilter, endDate, specificDate, startDate]
   );
-  const [filteredSaleItems, setFilteredSaleItems] = useState<SaleItem[]>([]);
+  const [chartSaleItems, setChartSaleItems] = useState<SaleItem[]>([]);
 
   const calculateMetrics = useCallback(async () => {
     const generation = ++metricsGeneration.current;
     await db.init();
     const dateFilteredSales = filterSalesByDate(sales);
-    const saleItems =
-      dateFilter === 'all'
-        ? await db.getAll<SaleItem>('sale_items')
-        : (
-            await Promise.all(
-              dateFilteredSales.map((sale) =>
-                db.getAllByIndex<SaleItem>('sale_items', 'sale_id', sale.id)
-              )
-            )
-          ).flat();
+    const nextSalesKey = sales.map((sale) => sale.id).join(',');
+    if (!saleItemsCache.current || salesCacheKey.current !== nextSalesKey) {
+      if (!saleItemsLoad.current || salesCacheKey.current !== nextSalesKey) {
+        salesCacheKey.current = nextSalesKey;
+        saleItemsLoad.current = db.getAll<SaleItem>('sale_items');
+      }
+      saleItemsCache.current = await saleItemsLoad.current;
+    }
+    const saleItems = saleItemsCache.current;
     if (generation !== metricsGeneration.current) return;
 
     const result = calculateFilteredMetrics({
@@ -240,7 +242,7 @@ export function MetricsView() {
     if (generation !== metricsGeneration.current) return;
 
     setFilteredSalesState(result.filteredSales);
-    setFilteredSaleItems(result.filteredSaleItems);
+    setChartSaleItems(saleItems);
     setTotalProfit(result.profit);
     setFilteredRevenue(result.revenue);
     setAllSoldProducts(result.productSales);
@@ -250,7 +252,6 @@ export function MetricsView() {
     );
   }, [
     categoryFilter,
-    dateFilter,
     filterSalesByDate,
     productFilter,
     products,
@@ -400,8 +401,10 @@ export function MetricsView() {
   }, []);
 
   useEffect(() => {
+    if (loading) return;
     calculateMetrics();
   }, [
+    loading,
     sales,
     categoryFilter,
     productFilter,
@@ -722,8 +725,18 @@ export function MetricsView() {
         </div>
       </div>
 
+      <p className='mb-3 text-sm' style={{ color: 'var(--color-text)' }}>
+        Estadísticas: desde las 08:00, hasta las 08:00 del día siguiente, sin
+        incluir ese instante.
+      </p>
       <div className='mb-6'>
-        <SalesChart sales={filteredSalesState} saleItems={filteredSaleItems} />
+        <SalesChart
+          sales={filteredSalesState}
+          saleItems={chartSaleItems}
+          products={products}
+          categoryFilter={categoryFilter}
+          productFilter={productFilter}
+        />
       </div>
 
       <div className='grid grid-cols-1 lg:grid-cols-2 gap-6'>
@@ -1009,6 +1022,7 @@ export function MetricsView() {
         products={products}
         materiaPrima={materiaPrima}
         sales={sales}
+        saleItems={chartSaleItems}
         dateFilter={dateFilter}
         startDate={startDate}
         endDate={endDate}

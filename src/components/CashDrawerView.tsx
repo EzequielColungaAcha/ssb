@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Wallet,
   Plus,
@@ -15,6 +15,7 @@ import { toast } from 'sonner';
 import { useCashDrawer } from '../hooks/useCashDrawer';
 import { adjustBillQuantity } from '../lib/saleCheckout';
 import { CashMovement, Sale, SaleItem, db } from '../lib/indexeddb';
+import { queryCashMovementsPage } from '../lib/cashMovementsPage';
 import { translations as t } from '../lib/translations';
 import { formatPrice, formatNumber } from '../lib/utils';
 import { ViewLoader } from './LoadingScreen';
@@ -99,7 +100,6 @@ export function CashDrawerView() {
     bills,
     updateBillQuantity,
     getTotalCash,
-    getCashMovements,
     resetCashDrawer,
     loading,
     refresh,
@@ -138,27 +138,12 @@ export function CashDrawerView() {
 
   const loadMovements = useCallback(async () => {
     setLoadingMovements(true);
-    const data = await getCashMovements();
-    setMovements(data);
-
-    // Fetch sale numbers for movements with sale_id
-    const saleIds = data
-      .filter((m) => m.sale_id)
-      .map((m) => m.sale_id as string);
-    const uniqueSaleIds = [...new Set(saleIds)];
-
-    const numbersMap: Record<string, string> = {};
-    await db.init();
-    for (const saleId of uniqueSaleIds) {
-      const sale = await db.get<Sale>('sales', saleId);
-      if (sale) {
-        numbersMap[saleId] = sale.sale_number;
-      }
-    }
-    setSaleNumbers(numbersMap);
+    const page = await queryCashMovementsPage(100);
+    setMovements(page.movements);
+    setSaleNumbers(page.saleNumbers);
 
     setLoadingMovements(false);
-  }, [getCashMovements]);
+  }, []);
 
   useEffect(() => {
     if (showMovements) {

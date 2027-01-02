@@ -17,15 +17,41 @@ function injectedPrecacheUrls() {
   return PRECACHE_URLS;
 }
 
+function isImmutableAsset(url) {
+  return /\/assets\/[^/]+-[A-Za-z0-9_-]{6,}\.(?:js|css)$/.test(url);
+}
+
+async function copyImmutableFromOldCaches(cache, url) {
+  if (!isImmutableAsset(url)) return false;
+  const cacheNames = await caches.keys();
+  for (const name of cacheNames) {
+    if (name === CACHE_NAME || !name.startsWith(CACHE_PREFIX)) continue;
+    const hit = await caches.open(name).then((old) => old.match(url));
+    if (hit) {
+      await cache.put(url, hit);
+      return true;
+    }
+  }
+  return false;
+}
+
+async function precacheUrls(cache, urls) {
+  for (const url of urls) {
+    if (await cache.match(url)) continue;
+    if (await copyImmutableFromOldCaches(cache, url)) continue;
+    await cache.add(url);
+  }
+}
+
 async function precacheBuild() {
   const cache = await caches.open(CACHE_NAME);
   const injected = injectedPrecacheUrls();
   if (injected) {
-    await cache.addAll(injected);
+    await precacheUrls(cache, injected);
     return;
   }
 
-  await cache.addAll(SHELL_URLS);
+  await precacheUrls(cache, SHELL_URLS);
   try {
     const response = await fetch('./index.html', { cache: 'no-store' });
     if (!response.ok) return;
@@ -35,7 +61,7 @@ async function precacheBuild() {
       ...html.matchAll(/(?:src|href)="([^"]+\.(?:js|css))"/g),
     ].map((match) => match[1]);
     if (assetUrls.length > 0) {
-      await cache.addAll(assetUrls);
+      await precacheUrls(cache, assetUrls);
     }
   } catch {
     // Offline install keeps the static shell.
@@ -93,6 +119,39 @@ async function matchFromCaches(request) {
   return undefined;
 }
 
+let shellWriteGeneration = 0;
+
+function isShellNavigation(url) {
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  return (
+    path === '/ssb' ||
+    path === '/ssb/index.html' ||
+    path === '/' ||
+    path === '/index.html' ||
+    path.endsWith('/ssb') ||
+    path.endsWith('/index.html')
+  );
+}
+
+async function isValidShellResponse(response) {
+  if (!response || !response.ok) return false;
+  const type = response.headers.get('content-type') || '';
+  if (!type.includes('text/html')) return false;
+  const html = await response.clone().text();
+  return (
+    html.includes('id="root"') &&
+    (html.includes('/ssb/') || html.includes('src="/src/main.tsx"') || html.includes('Súper Smash Burger'))
+  );
+}
+
+async function rememberShell(response, generation) {
+  if (generation !== shellWriteGeneration) return;
+  if (!(await isValidShellResponse(response))) return;
+  if (generation !== shellWriteGeneration) return;
+  const cache = await caches.open(CACHE_NAME);
+  await cache.put('./index.html', response.clone());
+}
+
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
@@ -110,15 +169,28 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          const responseToCache = response.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put('./index.html', responseToCache);
-          });
+      (async () => {
+        const cached = await matchFromCaches('./index.html');
+        const generation = ++shellWriteGeneration;
+        const network = fetch(request).then(async (response) => {
+          if (isShellNavigation(url)) {
+            event.waitUntil(rememberShell(response, generation));
+          }
           return response;
-        })
-        .catch(() => matchFromCaches('./index.html'))
+        });
+        try {
+          const response = await Promise.race([
+            network,
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error('navigate-timeout')), 4000)
+            ),
+          ]);
+          if (response && response.ok) return response;
+          return cached || response;
+        } catch {
+          return cached || network;
+        }
+      })()
     );
     return;
   }

@@ -45,6 +45,19 @@ export function CreateBusinessForm({
     try {
       updateSaving(true);
       setError(null);
+      const { isPosCheckoutBusy, isPosCartOpen } = await import('../lib/posBusy');
+      if (isPosCheckoutBusy()) {
+        throw new Error('Hay un cobro en curso');
+      }
+      if (isPosCartOpen()) {
+        const confirmed = window.confirm(
+          'Hay un pedido abierto. Si creás otro negocio se pierde. ¿Continuar?'
+        );
+        if (!confirmed) {
+          updateSaving(false);
+          return;
+        }
+      }
       await createBusiness({
         name,
         acronym,

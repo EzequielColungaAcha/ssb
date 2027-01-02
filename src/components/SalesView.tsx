@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Calendar,
   Package,
@@ -16,11 +16,12 @@ import {
   X,
   DollarSign,
 } from 'lucide-react';
-import { useSales } from '../hooks/useSales';
 import { useCashDrawer } from '../hooks/useCashDrawer';
 import { settleUnpaidSale } from '../lib/saleCheckout';
+import { amountToMinor, minorToPesosNumber } from '../lib/money';
 import { resendSaleToKds } from '../lib/kdsResend';
 import { db, Sale, SaleItem } from '../lib/indexeddb';
+import { querySalesPage } from '../lib/salesPage';
 import { formatPrice, formatNumber } from '../lib/utils';
 import { useTheme } from '../contexts/ThemeContext';
 import { toast } from 'sonner';
@@ -45,13 +46,24 @@ const BILL_DENOMINATIONS = [20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50, 2
 
 export function SalesView() {
   const { theme } = useTheme();
-  const { sales, getSaleItems, loading, refresh } = useSales();
   const { calculateOptimalChange, refresh: refreshCashDrawer } = useCashDrawer();
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [saleItems, setSaleItems] = useState<SaleItem[]>([]);
   const [sendingKds, setSendingKds] = useState(false);
   const [page, setPage] = useState(0);
   const pageSize = 30;
+  const [pageRows, setPageRows] = useState<Sale[]>([]);
+  const [matchedCount, setMatchedCount] = useState(0);
+  const [totalCount, setTotalCount] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [reloadToken, setReloadToken] = useState(0);
+  const refresh = useCallback(async () => {
+    setReloadToken((value) => value + 1);
+  }, []);
+  const getSaleItems = useCallback(async (saleId: string) => {
+    await db.init();
+    return db.getAllByIndex<SaleItem>('sale_items', 'sale_id', saleId);
+  }, []);
 
   // Filter state
   const [showFilters, setShowFilters] = useState(false);
@@ -68,47 +80,45 @@ export function SalesView() {
   const [markCashReceived, setMarkCashReceived] = useState(0);
   const [markBillHistory, setMarkBillHistory] = useState<number[]>([]);
 
-  // Filtered sales
-  const filteredSales = useMemo(() => {
-    return sales.filter((sale) => {
-      // Date from filter
-      if (dateFrom) {
-        const saleDate = new Date(sale.completed_at);
-        const [year, month, day] = dateFrom.split('-').map(Number);
-        const fromDate = new Date(year, month - 1, day, 0, 0, 0, 0);
-        if (saleDate < fromDate) return false;
-      }
+  const filteredSales = pageRows;
 
-      // Date to filter
-      if (dateTo) {
-        const saleDate = new Date(sale.completed_at);
-        const [year, month, day] = dateTo.split('-').map(Number);
-        const toDate = new Date(year, month - 1, day, 23, 59, 59, 999);
-        if (saleDate > toDate) return false;
-      }
-
-      // Payment method filter
-      if (paymentMethodFilters.size > 0) {
-        if (!paymentMethodFilters.has(sale.payment_method as PaymentMethodFilter)) {
-          return false;
-        }
-      }
-
-      // Order type filter
-      if (orderTypeFilter !== 'all') {
-        if (sale.order_type !== orderTypeFilter) return false;
-      }
-
-      // Payment status filter
-      if (paymentStatusFilter !== 'all') {
-        const isPaid = sale.payment_method !== 'unpaid';
-        if (paymentStatusFilter === 'paid' && !isPaid) return false;
-        if (paymentStatusFilter === 'unpaid' && isPaid) return false;
-      }
-
-      return true;
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      const result = await querySalesPage({
+        page,
+        pageSize,
+        filters: {
+          dateFrom: dateFrom || undefined,
+          dateTo: dateTo || undefined,
+          paymentMethods: [...paymentMethodFilters],
+          orderType: orderTypeFilter,
+          paymentStatus: paymentStatusFilter,
+        },
+      });
+      if (cancelled) return;
+      setPageRows(result.rows);
+      setMatchedCount(result.matched);
+      setTotalCount(result.total);
+      setLoading(false);
+    };
+    load().catch((error) => {
+      console.error(error);
+      if (!cancelled) setLoading(false);
     });
-  }, [sales, dateFrom, dateTo, paymentMethodFilters, orderTypeFilter, paymentStatusFilter]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    dateFrom,
+    dateTo,
+    orderTypeFilter,
+    page,
+    pageSize,
+    paymentMethodFilters,
+    paymentStatusFilter,
+    reloadToken,
+  ]);
 
   useEffect(() => {
     setPage(0);
@@ -176,7 +186,9 @@ export function SalesView() {
   // Calculate change for mark as paid
   const markChange = useMemo(() => {
     if (!selectedSale) return 0;
-    return markCashReceived - selectedSale.total_amount;
+    return minorToPesosNumber(
+      amountToMinor(markCashReceived) - amountToMinor(selectedSale.total_amount)
+    );
   }, [selectedSale, markCashReceived]);
 
   // Calculate change breakdown
@@ -215,12 +227,6 @@ export function SalesView() {
     if (!selectedSale || !canMarkAsPaid()) return;
 
     try {
-      const billsChange =
-        markPaymentMethod === 'cash' && markChangeBreakdown
-          ? Object.fromEntries(
-              markChangeBreakdown.map((bill) => [bill.bill_value, bill.quantity])
-            )
-          : undefined;
       const updatedSale = await settleUnpaidSale({
         saleId: selectedSale.id,
         paymentMethod: markPaymentMethod,
@@ -230,7 +236,6 @@ export function SalesView() {
           markPaymentMethod === 'cash'
             ? markChangeBreakdown || undefined
             : undefined,
-        billsChange,
       });
       setSelectedSale(updatedSale);
       await refresh();
@@ -291,6 +296,10 @@ export function SalesView() {
             </h1>
             <p className='opacity-60 mt-2' style={{ color: 'var(--color-text)' }}>
               Consultá el registro completo de todas las transacciones realizadas
+            </p>
+            <p className='text-sm mt-1' style={{ color: 'var(--color-text)' }}>
+              Historial: desde las 00:00, hasta las 00:00 del día siguiente, sin
+              incluir ese instante.
             </p>
           </div>
           <button
@@ -486,8 +495,8 @@ export function SalesView() {
               className='text-sm opacity-60'
               style={{ color: 'var(--color-text)' }}
             >
-              {filteredSales.length} {filteredSales.length === 1 ? 'venta' : 'ventas'}
-              {hasActiveFilters && ` (de ${sales.length})`}
+              {matchedCount} {matchedCount === 1 ? 'venta' : 'ventas'}
+              {hasActiveFilters && ` (de ${totalCount})`}
             </span>
           </div>
           <div className='space-y-3 flex-1 min-h-0 overflow-y-auto scrollbar-hide'>
@@ -497,7 +506,6 @@ export function SalesView() {
               </div>
             ) : (
               filteredSales
-                .slice(page * pageSize, page * pageSize + pageSize)
                 .map((sale) => (
                 <div
                   key={sale.id}
@@ -595,7 +603,7 @@ export function SalesView() {
                 </div>
               ))
             )}
-            {filteredSales.length > pageSize && (
+            {matchedCount > pageSize && (
               <div className='flex items-center justify-between pt-3'>
                 <button
                   onClick={() => setPage((current) => Math.max(0, current - 1))}
@@ -609,18 +617,18 @@ export function SalesView() {
                   Anterior
                 </button>
                 <span className='text-sm' style={{ color: 'var(--color-text)' }}>
-                  {page + 1} / {Math.ceil(filteredSales.length / pageSize)}
+                  {page + 1} / {Math.ceil(matchedCount / pageSize)}
                 </span>
                 <button
                   onClick={() =>
                     setPage((current) =>
                       Math.min(
-                        Math.ceil(filteredSales.length / pageSize) - 1,
+                        Math.ceil(matchedCount / pageSize) - 1,
                         current + 1
                       )
                     )
                   }
-                  disabled={(page + 1) * pageSize >= filteredSales.length}
+                  disabled={(page + 1) * pageSize >= matchedCount}
                   className='px-3 py-2 rounded-lg disabled:opacity-40'
                   style={{
                     backgroundColor: 'var(--color-background-accent)',

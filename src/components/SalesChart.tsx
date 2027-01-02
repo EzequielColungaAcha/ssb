@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { Sale, SaleItem } from '../lib/indexeddb';
+import { useState, useEffect, useCallback } from 'react';
+import { Product, Sale, SaleItem } from '../lib/indexeddb';
+import { calculateFilteredMetrics } from '../lib/metricsCalc';
 import {
   disambiguateChartLabels,
   getTimeBucket,
@@ -21,9 +22,18 @@ interface ChartDataPoint {
 interface SalesChartProps {
   sales: Sale[];
   saleItems: SaleItem[];
+  products?: Product[];
+  categoryFilter?: string;
+  productFilter?: string;
 }
 
-export function SalesChart({ sales, saleItems }: SalesChartProps) {
+export function SalesChart({
+  sales,
+  saleItems,
+  products = [],
+  categoryFilter = 'all',
+  productFilter = 'all',
+}: SalesChartProps) {
   const [timeFrame, setTimeFrame] = useState<TimeFrame>('day');
   const [chartMode, setChartMode] = useState<ChartMode>('sales');
   const [chartData, setChartData] = useState<ChartDataPoint[]>([]);
@@ -49,6 +59,13 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
     } = {};
 
     if (chartMode === 'sales') {
+      const attributable = calculateFilteredMetrics({
+        sales,
+        saleItems,
+        products,
+        categoryFilter,
+        productFilter,
+      }).saleRevenue;
       sales.forEach((sale) => {
         const saleDate = new Date(sale.completed_at);
         const { key, label, sortDate } = getTimeKey(saleDate);
@@ -56,7 +73,7 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
         if (!groupedData[key]) {
           groupedData[key] = { label, value: 0, count: 0, minDate: sortDate };
         }
-        groupedData[key].value += sale.total_amount;
+        groupedData[key].value += attributable.get(sale.id) ?? 0;
         groupedData[key].count += 1;
         if (sortDate < groupedData[key].minDate) {
           groupedData[key].minDate = sortDate;
@@ -146,7 +163,16 @@ export function SalesChart({ sales, saleItems }: SalesChartProps) {
     ).map(({ key, label, value, count }) => ({ key, label, value, count }));
 
     setChartData(sortedData);
-  }, [chartMode, getTimeKey, saleItems, sales, timeFrame]);
+  }, [
+    categoryFilter,
+    chartMode,
+    getTimeKey,
+    productFilter,
+    products,
+    saleItems,
+    sales,
+    timeFrame,
+  ]);
 
   const timeFrameButtons: { value: TimeFrame; label: string }[] = [
     { value: 'hour', label: 'H' },

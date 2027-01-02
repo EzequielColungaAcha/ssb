@@ -71,10 +71,17 @@ export default defineConfig({
   base: process.env.LOCAL_DEPLOY ? '/' : '/ssb/',
   define: {
     __APP_VERSION__: JSON.stringify(packageJson.version),
+    __SSB_MEASURE__: JSON.stringify(process.env.SSB_MEASURE === '1'),
   },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
+      ...(process.env.SSB_MEASURE === '1'
+        ? {
+            'react-dom/client': 'react-dom/profiling',
+            'react-dom': 'react-dom/profiling',
+          }
+        : {}),
     },
   },
   optimizeDeps: {

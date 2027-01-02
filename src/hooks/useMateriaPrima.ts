@@ -6,8 +6,11 @@ import {
   ProductMateriaPrima,
   Product,
   recordPriceChange,
+  type SaleStockDeductions,
 } from '../lib/indexeddb';
+import { applyMateriaDeductions } from '../lib/localStock';
 import { priceFromMarkup } from '../lib/pricing';
+import { bumpCatalogEpoch } from '../lib/catalogEpoch';
 
 export function useMateriaPrima() {
   const [materiaPrima, setMateriaPrima] = useState<MateriaPrima[]>([]);
@@ -17,12 +20,14 @@ export function useMateriaPrima() {
     Map<string, ProductMateriaPrima[]>
   >(new Map());
 
-  useEffect(() => {
-    loadMateriaPrima();
-    loadProductMateriaPrimaCache();
-  }, []);
+  const applyLocalDeductions = useCallback(
+    (deductions?: SaleStockDeductions | null) => {
+      setMateriaPrima((current) => applyMateriaDeductions(current, deductions));
+    },
+    []
+  );
 
-  const loadMateriaPrima = async () => {
+  const loadMateriaPrima = useCallback(async () => {
     try {
       await db.init();
       if (!db.hasStore('materia_prima')) {
@@ -40,10 +45,10 @@ export function useMateriaPrima() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   // Load all product materia prima links into cache
-  const loadProductMateriaPrimaCache = async () => {
+  const loadProductMateriaPrimaCache = useCallback(async () => {
     try {
       await db.init();
       if (!db.hasStore('product_materia_prima')) {
@@ -65,7 +70,12 @@ export function useMateriaPrima() {
       console.error('Error loading product materia prima cache:', error);
       setProductMPCache(new Map());
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    loadMateriaPrima();
+    loadProductMateriaPrimaCache();
+  }, [loadMateriaPrima, loadProductMateriaPrimaCache]);
 
   const addMateriaPrima = async (
     mp: Omit<MateriaPrima, 'id' | 'created_at' | 'updated_at'>
@@ -80,6 +90,7 @@ export function useMateriaPrima() {
         updated_at: now,
       };
       await db.add('materia_prima', newMP);
+      bumpCatalogEpoch();
       await loadMateriaPrima();
     } catch (error) {
       console.error('Error adding materia prima:', error);
@@ -102,6 +113,7 @@ export function useMateriaPrima() {
         updated_at: new Date().toISOString(),
       };
       await db.put('materia_prima', updated);
+      bumpCatalogEpoch();
 
       if (
         updates.cost_per_unit !== undefined &&
@@ -138,6 +150,7 @@ export function useMateriaPrima() {
       }
 
       await db.delete('materia_prima', id);
+      bumpCatalogEpoch();
       await loadMateriaPrima();
     } catch (error) {
       console.error('Error deleting materia prima:', error);
@@ -163,6 +176,7 @@ export function useMateriaPrima() {
       updated_at: new Date().toISOString(),
     };
     await db.put('materia_prima', updated);
+    bumpCatalogEpoch();
   };
 
   const getProductMateriaPrima = async (productId: string) => {
@@ -257,6 +271,7 @@ export function useMateriaPrima() {
         newCache.set(productId, newLinks);
         return newCache;
       });
+      bumpCatalogEpoch();
     } catch (error) {
       console.error('Error setting product materia prima:', error);
       throw error;
@@ -532,6 +547,7 @@ export function useMateriaPrima() {
     deductMateriaPrimaStock,
     calculateAvailableStock,
     refresh: loadMateriaPrima,
+    applyLocalDeductions,
     refreshCache: loadProductMateriaPrimaCache,
     productMPCache,
   };

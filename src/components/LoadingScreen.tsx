@@ -1,4 +1,3 @@
-import React from 'react';
 import { useLogo } from '../contexts/LogoContext';
 
 const iconPath = `${import.meta.env.BASE_URL}icon-192.png`;

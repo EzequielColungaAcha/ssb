@@ -619,7 +619,7 @@ describe('audit fix regressions', () => {
     assert.equal(first.ok, false);
     assert.equal(second.ok, false);
     assert.deepEqual(methods, ['POST']);
-    assert.equal(stored?.kds_sync, 'failed');
+    assert.equal(stored?.kds_sync, 'uncertain');
     assert.equal(stored?.kds_order_id, undefined);
     assert.equal(stored?.kds_post_without_id, true);
   });
@@ -655,7 +655,7 @@ describe('audit fix regressions', () => {
     assert.equal(first.ok, false);
     assert.equal(second.ok, false);
     assert.deepEqual(methods, ['POST']);
-    assert.equal(stored?.kds_sync, 'failed');
+    assert.equal(stored?.kds_sync, 'uncertain');
     assert.equal(stored?.kds_order_id, undefined);
     assert.equal(stored?.kds_post_without_id, true);
 

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { db, Combo, ComboSlot, Product } from '../lib/indexeddb';
 import { resolveComboPrice } from '../lib/pricing';
+import { bumpCatalogEpoch } from '../lib/catalogEpoch';
 
 export interface VariableIngredientSelection {
   materia_prima_id: string;
@@ -23,11 +24,7 @@ export function useCombo() {
   const [combos, setCombos] = useState<Combo[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    loadCombos();
-  }, []);
-
-  const loadCombos = async () => {
+  const loadCombos = useCallback(async () => {
     try {
       await db.init();
       if (!db.hasStore('combos')) {
@@ -45,7 +42,11 @@ export function useCombo() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    loadCombos();
+  }, [loadCombos]);
 
   const addCombo = async (
     combo: Omit<Combo, 'id' | 'created_at' | 'updated_at'>
@@ -60,6 +61,7 @@ export function useCombo() {
         updated_at: now,
       };
       await db.add('combos', newCombo);
+      bumpCatalogEpoch();
       await loadCombos();
       return newCombo.id;
     } catch (error) {
@@ -80,6 +82,7 @@ export function useCombo() {
         updated_at: new Date().toISOString(),
       };
       await db.put('combos', updated);
+      bumpCatalogEpoch();
       await loadCombos();
     } catch (error) {
       console.error('Error updating combo:', error);
@@ -91,6 +94,7 @@ export function useCombo() {
     try {
       await db.init();
       await db.delete('combos', id);
+      bumpCatalogEpoch();
       await loadCombos();
     } catch (error) {
       console.error('Error deleting combo:', error);
@@ -99,7 +103,7 @@ export function useCombo() {
   };
 
   // Batch update combos without reloading for each one
-  const updateCombosOrder = async (
+  const updateCombosOrder = useCallback(async (
     orderUpdates: Array<{ id: string; display_order: number }>
   ) => {
     try {
@@ -116,12 +120,13 @@ export function useCombo() {
         }
       }
       // Reload only once after all updates
+      bumpCatalogEpoch();
       await loadCombos();
     } catch (error) {
       console.error('Error updating combos order:', error);
       throw error;
     }
-  };
+  }, [loadCombos]);
 
   const calculateComboPrice = useCallback(
     async (
@@ -135,12 +140,14 @@ export function useCombo() {
       try {
         await db.init();
         const selections = [];
+        const products = await db.getMany<Product>(
+          'products',
+          selectedProducts.map((selection) => selection.productId)
+        );
 
-        for (const selection of selectedProducts) {
-          const product = await db.get<Product>(
-            'products',
-            selection.productId
-          );
+        for (let index = 0; index < selectedProducts.length; index++) {
+          const product = products[index];
+          const selection = selectedProducts[index];
           if (product) {
             selections.push({
               price: product.price,
@@ -164,12 +171,14 @@ export function useCombo() {
       try {
         await db.init();
         const selections: ComboSelection[] = [];
+        const products = await db.getMany<Product>(
+          'products',
+          combo.slots.map((slot) => slot.default_product_id)
+        );
 
-        for (const slot of combo.slots) {
-          const product = await db.get<Product>(
-            'products',
-            slot.default_product_id
-          );
+        for (let index = 0; index < combo.slots.length; index++) {
+          const slot = combo.slots[index];
+          const product = products[index];
           if (product) {
             for (let i = 0; i < slot.quantity; i++) {
               selections.push({
@@ -197,16 +206,10 @@ export function useCombo() {
     async (slot: ComboSlot): Promise<Product[]> => {
       try {
         await db.init();
-        const products: Product[] = [];
-
-        for (const productId of slot.product_ids) {
-          const product = await db.get<Product>('products', productId);
-          if (product && product.active) {
-            products.push(product);
-          }
-        }
-
-        return products;
+        const rows = await db.getMany<Product>('products', slot.product_ids);
+        return rows.filter(
+          (product): product is Product => Boolean(product && product.active)
+        );
       } catch (error) {
         console.error('Error getting slot products:', error);
         return [];

@@ -1,6 +1,15 @@
 import { useState, useEffect, useCallback } from 'react';
 import { db, CashDrawer, CashMovement } from '../lib/indexeddb';
-import { readConfirmedDrawerQuantities } from '../lib/drawerSnapshot';
+import {
+  findOptimalChange,
+  type ChangeBreakdown,
+} from '../lib/cashChange';
+import {
+  adjustBillQuantity as adjustBillQuantityTx,
+  closeCashDrawer,
+  setBillQuantity as setBillQuantityTx,
+} from '../lib/saleCheckout';
+import { bumpCatalogEpoch } from '../lib/catalogEpoch';
 
 export interface CashDrawerBill {
   id: string;
@@ -9,10 +18,7 @@ export interface CashDrawerBill {
   updated_at: string;
 }
 
-export interface ChangeBreakdown {
-  bill_value: number;
-  quantity: number;
-}
+export type { ChangeBreakdown };
 
 const BILL_DENOMINATIONS = [
   10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000,
@@ -51,13 +57,19 @@ export function useCashDrawer() {
   const loadBills = useCallback(async () => {
     try {
       await db.init();
-      await initializeBills();
-      const confirmed = await readConfirmedDrawerQuantities();
-      const data = await db.getAll<CashDrawer>('cash_drawer');
+      let data = await db.getAll<CashDrawer>('cash_drawer');
+      const present = new Set(data.map((row) => row.denomination));
+      const missing = BILL_DENOMINATIONS.filter(
+        (denomination) => !present.has(denomination)
+      );
+      if (missing.length > 0) {
+        await initializeBills();
+        data = await db.getAll<CashDrawer>('cash_drawer');
+      }
       const mapped: CashDrawerBill[] = data.map((d) => ({
         id: d.id,
         denomination: d.denomination,
-        quantity: confirmed[d.denomination] ?? d.quantity,
+        quantity: d.quantity,
         updated_at: d.updated_at,
       }));
       const sorted = mapped.sort((a, b) => b.denomination - a.denomination);
@@ -118,50 +130,8 @@ export function useCashDrawer() {
     description?: string
   ) => {
     try {
-      await db.init();
-      await ensureBillExists(denomination);
-
-      let quantityDiff = 0;
-      await db.runReadWrite(['cash_drawer'], async (tx) => {
-        const store = tx.objectStore('cash_drawer');
-        const existing = await new Promise<CashDrawer[]>((resolve, reject) => {
-          const request = store.index('denomination').getAll(denomination);
-          request.onsuccess = () => resolve(request.result as CashDrawer[]);
-          request.onerror = () => reject(request.error);
-        });
-        if (existing.length === 0) throw new Error('Bill not found');
-        const currentBill = existing[0];
-        quantityDiff = quantity - currentBill.quantity;
-        await new Promise<void>((resolve, reject) => {
-          const request = store.put({
-            ...currentBill,
-            quantity,
-            updated_at: new Date().toISOString(),
-          });
-          request.onsuccess = () => resolve();
-          request.onerror = () => reject(request.error);
-        });
-      });
-
-      if (logType && quantityDiff !== 0) {
-        const buildBillChange = (
-          denomination: number,
-          quantityDiff: number
-        ) => ({
-          [denomination.toString()]: Math.abs(quantityDiff),
-        });
-
-        const billChange = buildBillChange(denomination, quantityDiff);
-
-        await logMovement(
-          logType,
-          quantityDiff > 0 ? billChange : undefined,
-          quantityDiff < 0 ? billChange : undefined,
-          undefined,
-          description
-        );
-      }
-
+      await setBillQuantityTx(denomination, quantity, logType, description);
+      bumpCatalogEpoch();
       await loadBills();
     } catch (error) {
       console.error('Error updating bill quantity:', error);
@@ -196,17 +166,13 @@ export function useCashDrawer() {
     quantity: number,
     saleId?: string
   ) => {
-    await ensureBillExists(denomination);
-    const bill = bills.find((b) => b.denomination === denomination);
-    if (bill) {
-      await updateBillQuantity(denomination, bill.quantity + quantity);
-      await logMovement(
-        saleId ? 'sale' : 'manual_add',
-        { [denomination.toString()]: quantity },
-        undefined,
-        saleId
-      );
-    }
+    await adjustBillQuantityTx(
+      denomination,
+      quantity,
+      saleId ? 'sale' : 'manual_add'
+    );
+    bumpCatalogEpoch();
+    await loadBills();
   };
 
   const removeBills = async (
@@ -214,53 +180,21 @@ export function useCashDrawer() {
     quantity: number,
     saleId?: string
   ) => {
-    const bill = bills.find((b) => b.denomination === denomination);
-    if (bill && bill.quantity >= quantity) {
-      await updateBillQuantity(denomination, bill.quantity - quantity);
-      await logMovement(
-        saleId ? 'change_given' : 'manual_remove',
-        undefined,
-        { [denomination.toString()]: quantity },
-        saleId
-      );
-    }
-  };
-
-  const calculateOptimalChange = (
-    changeAmount: number
-  ): ChangeBreakdown[] | null => {
-    if (changeAmount === 0) return [];
-    if (changeAmount < 0) return null;
-
-    const sortedBills = [...bills].sort(
-      (a, b) => b.denomination - a.denomination
+    await adjustBillQuantityTx(
+      denomination,
+      -quantity,
+      saleId ? 'change_given' : 'manual_remove'
     );
-    const result: ChangeBreakdown[] = [];
-    let remaining = changeAmount;
-
-    for (const bill of sortedBills) {
-      if (bill.quantity === 0) continue;
-
-      const maxBillsNeeded = Math.floor(remaining / bill.denomination);
-      const billsToUse = Math.min(maxBillsNeeded, bill.quantity);
-
-      if (billsToUse > 0) {
-        result.push({
-          bill_value: bill.denomination,
-          quantity: billsToUse,
-        });
-        remaining -= billsToUse * bill.denomination;
-      }
-
-      if (remaining === 0) break;
-    }
-
-    if (remaining > 0) {
-      return null;
-    }
-
-    return result;
+    bumpCatalogEpoch();
+    await loadBills();
   };
+
+  const calculateOptimalChange = useCallback(
+    (changeAmount: number): ChangeBreakdown[] | null => {
+      return findOptimalChange(changeAmount, bills);
+    },
+    [bills]
+  );
 
   const processChange = async (
     changeBreakdown: ChangeBreakdown[],
@@ -350,46 +284,8 @@ export function useCashDrawer() {
 
   const resetCashDrawer = async () => {
     try {
-      await db.init();
-
-      const currentState: Record<string, number> = {};
-      bills.forEach((bill) => {
-        if (bill.quantity > 0) {
-          currentState[bill.denomination.toString()] = bill.quantity;
-        }
-      });
-
-      for (const bill of bills) {
-        if (bill.quantity > 0) {
-          const updated: CashDrawer = {
-            ...bill,
-            quantity: 0,
-            updated_at: new Date().toISOString(),
-          };
-          const existing = await db.getAllByIndex<CashDrawer>(
-            'cash_drawer',
-            'denomination',
-            bill.denomination
-          );
-          if (existing.length > 0) {
-            await db.put('cash_drawer', { ...updated, id: existing[0].id });
-          }
-        }
-      }
-
-      const totalCashBefore = Object.entries(currentState).reduce(
-        (sum, [denom, qty]) => sum + Number(denom) * qty,
-        0
-      );
-
-      await logMovement(
-        'cash_closing',
-        undefined,
-        currentState,
-        undefined,
-        `Cierre de caja - Total: $${totalCashBefore.toFixed(2)}`
-      );
-
+      await closeCashDrawer();
+      bumpCatalogEpoch();
       await loadBills();
     } catch (error) {
       console.error('Error resetting cash drawer:', error);

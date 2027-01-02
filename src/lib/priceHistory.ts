@@ -1,5 +1,5 @@
-import { PriceHistoryEntry } from './indexeddb';
-import { DateRange } from './dateFilter';
+import type { PriceHistoryEntry } from './indexeddb';
+import type { DateRange } from './dateFilter';
 
 export interface HistoryPoint {
   at: string;
@@ -34,7 +34,7 @@ export function historyStepPoints(
     .find((entry) => new Date(entry.created_at) < range.start);
   const inside = sorted.filter((entry) => {
     const time = new Date(entry.created_at).getTime();
-    return time >= range.start.getTime() && time <= range.end.getTime();
+    return time >= range.start.getTime() && time < range.end.getTime();
   });
 
   const points: HistoryPoint[] = [];
@@ -81,14 +81,27 @@ export function alignSeries(
     ...new Set(series.flatMap((item) => item.points.map((point) => point.at))),
   ].sort();
 
+  const cursors = series.map((item) => ({
+    id: item.id,
+    points: [...item.points].sort((a, b) => a.at.localeCompare(b.at)),
+    index: 0,
+    last: null as number | null,
+  }));
+
   return times.map((at) => {
     const row: Record<string, string | number | null> = {
       at,
       label: formatHistoryLabel(at),
     };
-    for (const item of series) {
-      const known = item.points.filter((point) => point.at <= at);
-      row[item.id] = known.length > 0 ? known[known.length - 1].value : null;
+    for (const cursor of cursors) {
+      while (
+        cursor.index < cursor.points.length &&
+        cursor.points[cursor.index].at <= at
+      ) {
+        cursor.last = cursor.points[cursor.index].value;
+        cursor.index += 1;
+      }
+      row[cursor.id] = cursor.last;
     }
     return row;
   });

@@ -4,18 +4,28 @@ let cartOpen = false;
 let checkoutBusy = false;
 const listeners = new Set<BusyListener>();
 
-export function setPosCartOpen(open: boolean): void {
-  cartOpen = open;
-  notify();
-}
-
-export function setPosCheckoutBusy(busy: boolean): void {
-  checkoutBusy = busy;
+export function setPosBusyState(state: {
+  cartOpen: boolean;
+  checkoutBusy: boolean;
+}): void {
+  const nextCart = state.cartOpen;
+  const nextCheckout = state.checkoutBusy;
+  if (cartOpen === nextCart && checkoutBusy === nextCheckout) return;
+  cartOpen = nextCart;
+  checkoutBusy = nextCheckout;
   notify();
 }
 
 export function isPosBusy(): boolean {
   return cartOpen || checkoutBusy;
+}
+
+export function isPosCheckoutBusy(): boolean {
+  return checkoutBusy;
+}
+
+export function isPosCartOpen(): boolean {
+  return cartOpen;
 }
 
 export function subscribePosBusy(listener: BusyListener): () => void {

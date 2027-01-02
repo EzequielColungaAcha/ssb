@@ -31,21 +31,13 @@ export function businessDayStart(
   return new Date(year, monthIndex, day, BUSINESS_DAY_START_HOUR, 0, 0, 0);
 }
 
-/** Fin inclusivo: 7:59:59.999 del día siguiente. */
+/** Fin exclusivo: 08:00 del día siguiente. */
 export function businessDayEnd(
   year: number,
   monthIndex: number,
   day: number
 ): Date {
-  return new Date(
-    year,
-    monthIndex,
-    day + 1,
-    BUSINESS_DAY_START_HOUR - 1,
-    59,
-    59,
-    999
-  );
+  return new Date(year, monthIndex, day + 1, BUSINESS_DAY_START_HOUR, 0, 0, 0);
 }
 
 function rangeForBusinessDate(businessDate: Date): DateRange {
@@ -172,10 +164,10 @@ export function resolveDateRange(
 
 export function isSingleDayRange(range: DateRange | null): boolean {
   if (!range) return false;
-  const duration = range.end.getTime() - range.start.getTime();
-  if (duration <= 0) return false;
+  if (range.end.getTime() <= range.start.getTime()) return false;
+  const lastInstant = new Date(range.end.getTime() - 1);
   return (
     businessDayDate(range.start).getTime() ===
-    businessDayDate(range.end).getTime()
+    businessDayDate(lastInstant).getTime()
   );
 }

@@ -1,4 +1,6 @@
 import type { Product, Sale, SaleItem } from './indexeddb';
+import { amountToMinor, minorToPesosNumber } from './money';
+import { comboSharePesos } from './comboShare';
 
 export interface ProductSalesRow {
   product_id: string;
@@ -14,6 +16,7 @@ export interface MetricsResult {
   revenue: number;
   profit: number;
   productSales: ProductSalesRow[];
+  saleRevenue: Map<string, number>;
 }
 
 function itemCategory(item: SaleItem, products: Product[]): string | undefined {
@@ -37,6 +40,22 @@ function itemMatchesFilters(
 
 function comboInstanceKey(item: SaleItem): string {
   return item.combo_instance_id || item.id;
+}
+
+export function attributableSaleRevenue(input: {
+  sale: Sale;
+  saleItems: SaleItem[];
+  products: Product[];
+  categoryFilter: string;
+  productFilter: string;
+}): number {
+  return calculateFilteredMetrics({
+    sales: [input.sale],
+    saleItems: input.saleItems,
+    products: input.products,
+    categoryFilter: input.categoryFilter,
+    productFilter: input.productFilter,
+  }).revenue;
 }
 
 export function calculateFilteredMetrics(input: {
@@ -81,8 +100,9 @@ export function calculateFilteredMetrics(input: {
   }
 
   const productSales = new Map<string, ProductSalesRow>();
-  let revenue = 0;
-  let profit = 0;
+  let revenueMinor = 0;
+  let profitMinor = 0;
+  const saleRevenue = new Map<string, number>();
 
   const addProduct = (
     item: SaleItem,
@@ -106,6 +126,7 @@ export function calculateFilteredMetrics(input: {
   for (const sale of filteredSales) {
     const saleItems = itemsBySale.get(sale.id) || [];
     const comboGroups = new Map<string, SaleItem[]>();
+    let saleMinor = 0;
 
     for (const item of saleItems) {
       if (item.combo_name || item.combo_instance_id) {
@@ -127,15 +148,26 @@ export function calculateFilteredMetrics(input: {
         continue;
       }
 
-      const itemRevenue = item.subtotal || item.product_price * item.quantity;
+      const itemRevenue =
+        item.subtotal || item.product_price * item.quantity;
       const itemProfit =
         (item.product_price - (item.production_cost || 0)) * item.quantity;
       addProduct(item, item.quantity, itemRevenue, itemProfit);
-      revenue += itemRevenue;
-      profit += itemProfit;
+      saleMinor += amountToMinor(itemRevenue);
+      profitMinor += amountToMinor(itemProfit);
     }
 
     for (const group of comboGroups.values()) {
+      const comboPrice = group[0]?.combo_unit_price || 0;
+      const shares = comboSharePesos(
+        comboPrice,
+        group.map((item) => ({
+          id: item.id,
+          line_id: item.line_id,
+          product_price: item.product_price,
+          quantity: item.quantity,
+        }))
+      );
       const matching = group.filter((item) =>
         itemMatchesFilters(
           item,
@@ -146,52 +178,33 @@ export function calculateFilteredMetrics(input: {
       );
       if (matching.length === 0) continue;
 
-      const listTotal = group.reduce(
-        (sum, item) => sum + item.product_price * item.quantity,
-        0
-      );
-      const matchTotal = matching.reduce(
-        (sum, item) => sum + item.product_price * item.quantity,
-        0
-      );
-      const comboPrice = group[0]?.combo_unit_price || 0;
-      const share = listTotal > 0 ? matchTotal / listTotal : 1;
-      const comboRevenue = filtersActive ? comboPrice * share : comboPrice;
-      const comboCost = matching.reduce(
-        (sum, item) => sum + (item.production_cost || 0) * item.quantity,
-        0
-      );
-      const fullCost = group.reduce(
-        (sum, item) => sum + (item.production_cost || 0) * item.quantity,
-        0
-      );
-
-      revenue += comboRevenue;
-      profit += comboRevenue - (filtersActive ? comboCost : fullCost);
-
       for (const item of matching) {
-        const itemList = item.product_price * item.quantity;
-        const itemShare = listTotal > 0 ? itemList / listTotal : 0;
-        const itemRevenue = comboPrice * itemShare;
+        const itemRevenue = shares.get(item.id) || 0;
         const itemProfit =
           itemRevenue - (item.production_cost || 0) * item.quantity;
         addProduct(item, item.quantity, itemRevenue, itemProfit);
+        saleMinor += amountToMinor(itemRevenue);
+        profitMinor += amountToMinor(itemProfit);
       }
     }
 
     if (!filtersActive && sale.delivery_charge) {
-      revenue += sale.delivery_charge;
-      profit += sale.delivery_charge;
+      saleMinor += amountToMinor(sale.delivery_charge);
+      profitMinor += amountToMinor(sale.delivery_charge);
     }
+
+    revenueMinor += saleMinor;
+    saleRevenue.set(sale.id, minorToPesosNumber(saleMinor));
   }
 
   return {
     filteredSales,
     filteredSaleItems,
-    revenue,
-    profit,
+    revenue: minorToPesosNumber(revenueMinor),
+    profit: minorToPesosNumber(profitMinor),
     productSales: [...productSales.values()].sort(
       (a, b) => b.quantity - a.quantity
     ),
+    saleRevenue,
   };
 }

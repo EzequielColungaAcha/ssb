@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SSB recuperación DB 12</title>
+    <style>
+      body { font-family: sans-serif; margin: 24px; }
+      pre { white-space: pre-wrap; background: #f4f4f4; padding: 12px; }
+    </style>
+  </head>
+  <body>
+    <h1>Recuperación SSB · DB_VERSION 12</h1>
+    <p>
+      Artefacto no publicado. Revisa las bases de negocio sin cambiar su versión.
+      La migración a la versión 12 se hace solo sobre la base elegida. No borra
+      ventas, caja ni cola de cocina.
+    </p>
+    <button id="scan">Revisar bases locales</button>
+    <label>
+      Base a migrar
+      <input id="db-name" placeholder="POS_DB_..." />
+    </label>
+    <button id="migrate">Migrar base elegida a 12</button>
+    <pre id="out">Sin revisar.</pre>
+    <script src="./recover.js"></script>
+  </body>
+</html>

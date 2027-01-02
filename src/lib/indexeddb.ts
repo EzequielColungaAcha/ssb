@@ -1,6 +1,8 @@
 import { openRegisteredBusinessDatabase } from './existingDatabase';
+import { assertImportUnlocked } from './importLock';
+import type { ImportInspection } from './dataBackup';
 
-export const DB_VERSION = 11;
+export const DB_VERSION = 12;
 
 function ensureIndex(
   store: IDBObjectStore,
@@ -32,6 +34,7 @@ export function ensureBusinessStores(
   ensureIndex(sales, 'completed_at', 'completed_at');
   ensureIndex(sales, 'sale_number', 'sale_number', true);
   ensureIndex(sales, 'checkout_id', 'checkout_id', true);
+  ensureIndex(sales, 'kds_sync', 'kds_sync');
 
   const saleItems = store('sale_items');
   ensureIndex(saleItems, 'sale_id', 'sale_id');
@@ -141,9 +144,14 @@ export interface Sale {
   checkout_id?: string;
   settled_at?: string;
   stock_deductions?: SaleStockDeductions;
-  kds_sync?: 'pending' | 'synced' | 'failed';
+  kds_sync?: 'pending' | 'sending' | 'uncertain' | 'synced' | 'failed';
   kds_order_id?: string;
   kds_post_without_id?: boolean;
+  kds_attempt_owner?: string;
+  kds_attempt_at?: string;
+  kds_post_started?: boolean;
+  kds_attempt_count?: number;
+  kds_attempt_token?: string;
   completed_at: string;
   created_at: string;
 }
@@ -246,6 +254,10 @@ export interface AppSettings {
   event_mode?: boolean; // true => sales do not reduce materia prima stock
   update_url?: string; // URL to fetch version.json for update checks (e.g. GH Pages URL)
   next_sale_number?: number;
+  kds_lock_owner?: string;
+  kds_lock_expires_at?: number;
+  import_lock_owner?: string;
+  import_lock_expires_at?: number;
   updated_at: string;
 }
 
@@ -348,6 +360,10 @@ class IndexedDBService {
   private currentName: string | null = null;
   private lastOpenedName: string | null = null;
 
+  get databaseName(): string | null {
+    return this.currentName ?? this.lastOpenedName;
+  }
+
   async init(name?: string): Promise<void> {
     const target = name ?? this.currentName ?? this.lastOpenedName;
     if (!target) {
@@ -406,12 +422,30 @@ class IndexedDBService {
     return this.db ? this.db.objectStoreNames.contains(storeName) : false;
   }
 
+  async runImportReadWrite<T>(
+    storeNames: string[],
+    work: (tx: IDBTransaction) => Promise<T>
+  ): Promise<T> {
+    return this.runReadWriteInternal(storeNames, work, true);
+  }
+
   async runReadWrite<T>(
     storeNames: string[],
     work: (tx: IDBTransaction) => Promise<T>
   ): Promise<T> {
+    return this.runReadWriteInternal(storeNames, work, false);
+  }
+
+  private async runReadWriteInternal<T>(
+    storeNames: string[],
+    work: (tx: IDBTransaction) => Promise<T>,
+    bypassImportLock: boolean
+  ): Promise<T> {
     await this.init();
     if (!this.db) throw new Error('Database not initialized');
+    if (!bypassImportLock) {
+      assertImportUnlocked(this.currentName);
+    }
     const names = storeNames.filter((name) =>
       this.db!.objectStoreNames.contains(name)
     );
@@ -459,6 +493,29 @@ class IndexedDBService {
     });
   }
 
+  async getMany<T>(storeName: string, ids: string[]): Promise<Array<T | undefined>> {
+    await this.init();
+    if (!this.db || ids.length === 0) return ids.map(() => undefined);
+    if (!this.db.objectStoreNames.contains(storeName)) {
+      return ids.map(() => undefined);
+    }
+    const tx = this.db.transaction(storeName, 'readonly');
+    const done = idbTransactionDone(tx);
+    const store = tx.objectStore(storeName);
+    const rows = await Promise.all(
+      ids.map(
+        (id) =>
+          new Promise<T | undefined>((resolve, reject) => {
+            const request = store.get(id);
+            request.onsuccess = () => resolve(request.result as T | undefined);
+            request.onerror = () => reject(request.error);
+          })
+      )
+    );
+    await done;
+    return rows;
+  }
+
   async getAll<T>(storeName: string): Promise<T[]> {
     return new Promise((resolve, reject) => {
       const store = this.getStore(storeName);
@@ -496,6 +553,40 @@ class IndexedDBService {
     });
   }
 
+  async count(storeName: string): Promise<number> {
+    await this.init();
+    return new Promise((resolve, reject) => {
+      const request = this.getStore(storeName).count();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  async iterateIndexReverse<T>(
+    storeName: string,
+    indexName: string,
+    visit: (row: T) => boolean | void
+  ): Promise<void> {
+    await this.init();
+    await new Promise<void>((resolve, reject) => {
+      const request = this.getStore(storeName).index(indexName).openCursor(null, 'prev');
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const keepGoing = visit(cursor.value as T);
+        if (keepGoing === false) {
+          resolve();
+          return;
+        }
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error);
+    });
+  }
+
   async delete(storeName: string, id: string): Promise<void> {
     await this.runReadWrite([storeName], async (tx) => {
       await idbRequest(tx.objectStore(storeName).delete(id));
@@ -508,84 +599,71 @@ class IndexedDBService {
     });
   }
 
-  async exportData(): Promise<string> {
-    const [
-      products,
-      sales,
-      sale_items,
-      cash_drawer,
-      cash_movements,
-      logo_config,
-      materia_prima,
-      product_materia_prima,
-      combos,
-      app_settings,
-      kds_orders,
-      price_history,
-    ] = await Promise.all([
-      this.getAll<Product>('products'),
-      this.getAll<Sale>('sales'),
-      this.getAll<SaleItem>('sale_items'),
-      this.getAll<CashDrawer>('cash_drawer'),
-      this.getAll<CashMovement>('cash_movements'),
-      this.getAll<LogoConfig>('logo_config'),
-      this.getAll<MateriaPrima>('materia_prima'),
-      this.getAll<ProductMateriaPrima>('product_materia_prima'),
-      this.hasStore('combos') ? this.getAll<Combo>('combos') : [],
-      this.getAll<AppSettings>('app_settings'),
-      this.hasStore('kds_orders') ? this.getAll<KDSOrder>('kds_orders') : [],
-      this.hasStore('price_history')
-        ? this.getAll<PriceHistoryEntry>('price_history')
-        : [],
-    ]);
-
-    const data = {
-      products,
-      sales,
-      sale_items,
-      cash_drawer,
-      cash_movements,
-      logo_config,
-      materia_prima,
-      product_materia_prima,
-      combos,
-      app_settings,
-      kds_orders,
-      price_history,
-    };
-
-    return JSON.stringify(data);
+  async exportData(
+    onProgress?: (progress: { store: string; done: number; total: number }) => void
+  ): Promise<string> {
+    const { exportBusinessData } = await import('./dataBackup');
+    return exportBusinessData(this, onProgress);
   }
 
-  async importData(jsonString: string): Promise<void> {
-    const parsed: unknown = JSON.parse(jsonString);
-    const data = validateImportData(parsed);
-    await this.init();
-    const stores = BUSINESS_STORES.filter((name) => this.hasStore(name));
-    await this.runReadWrite([...stores], async (tx) => {
-      for (const name of stores) {
-        await idbRequest(tx.objectStore(name).clear());
-      }
-      const write = async (name: string, rows: unknown[]) => {
-        if (!this.hasStore(name)) return;
-        const objectStore = tx.objectStore(name);
-        for (const row of rows) {
-          await idbRequest(objectStore.add(row));
+  async iterateStore(
+    storeName: string,
+    visit: (row: unknown) => void
+  ): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      const request = this.getStore(storeName).openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) {
+          resolve();
+          return;
         }
+        visit(cursor.value);
+        cursor.continue();
       };
-      await write('products', data.products);
-      await write('sales', data.sales);
-      await write('sale_items', data.sale_items);
-      await write('cash_drawer', data.cash_drawer);
-      await write('cash_movements', data.cash_movements);
-      await write('logo_config', data.logo_config);
-      await write('materia_prima', data.materia_prima);
-      await write('product_materia_prima', data.product_materia_prima);
-      await write('combos', data.combos);
-      await write('app_settings', data.app_settings);
-      await write('kds_orders', data.kds_orders);
-      await write('price_history', data.price_history);
+      request.onerror = () => reject(request.error);
     });
+  }
+
+  async readStoresSnapshot(
+    storeNames: string[]
+  ): Promise<Record<string, unknown[]>> {
+    await this.init();
+    if (!this.db) throw new Error('Database not initialized');
+    const names = storeNames.filter((name) =>
+      this.db!.objectStoreNames.contains(name)
+    );
+    const snapshot: Record<string, unknown[]> = {};
+    for (const name of storeNames) snapshot[name] = [];
+    if (names.length === 0) return snapshot;
+    const tx = this.db.transaction(names, 'readonly');
+    const done = idbTransactionDone(tx);
+    await Promise.all(
+      names.map(
+        (name) =>
+          new Promise<void>((resolve, reject) => {
+            const request = tx.objectStore(name).getAll();
+            request.onsuccess = () => {
+              snapshot[name] = request.result as unknown[];
+              resolve();
+            };
+            request.onerror = () => reject(request.error);
+          })
+      )
+    );
+    await done;
+    return snapshot;
+  }
+
+  async importData(
+    jsonString: string,
+    options?: {
+      confirmReplaceNewer?: boolean;
+      onProgress?: (progress: { store: string; done: number; total: number }) => void;
+    }
+  ): Promise<ImportInspection> {
+    const { importBusinessData } = await import('./dataBackup');
+    return importBusinessData(this, jsonString, options);
   }
 
   async resetDatabase(): Promise<void> {
@@ -599,232 +677,55 @@ class IndexedDBService {
   }
 }
 
-export interface ImportPayload {
-  products: unknown[];
-  sales: unknown[];
-  sale_items: unknown[];
-  cash_drawer: unknown[];
-  cash_movements: unknown[];
-  logo_config: unknown[];
-  materia_prima: unknown[];
-  product_materia_prima: unknown[];
-  combos: unknown[];
-  app_settings: unknown[];
-  kds_orders: unknown[];
-  price_history: unknown[];
-}
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function requireString(
-  store: string,
-  row: Record<string, unknown>,
-  field: string
-): void {
-  if (!isNonEmptyString(row[field])) {
-    throw new Error(`Hay un registro incompleto en ${store}`);
-  }
-}
-
-function requireNumber(
-  store: string,
-  row: Record<string, unknown>,
-  field: string
-): void {
-  if (!isFiniteNumber(row[field])) {
-    throw new Error(`Hay un registro incompleto en ${store}`);
-  }
-}
-
-function requireBoolean(
-  store: string,
-  row: Record<string, unknown>,
-  field: string
-): void {
-  if (typeof row[field] !== 'boolean') {
-    throw new Error(`Hay un registro incompleto en ${store}`);
-  }
-}
-
-function assertImportRecord(store: string, row: Record<string, unknown>): void {
-  requireString(store, row, 'id');
-  switch (store) {
-    case 'products':
-      requireString(store, row, 'name');
-      requireNumber(store, row, 'price');
-      requireString(store, row, 'category');
-      requireNumber(store, row, 'stock');
-      requireBoolean(store, row, 'active');
-      requireNumber(store, row, 'production_cost');
-      requireBoolean(store, row, 'uses_materia_prima');
-      requireString(store, row, 'created_at');
-      requireString(store, row, 'updated_at');
-      return;
-    case 'sales':
-      requireString(store, row, 'sale_number');
-      requireNumber(store, row, 'total_amount');
-      requireString(store, row, 'payment_method');
-      requireString(store, row, 'completed_at');
-      requireString(store, row, 'created_at');
-      return;
-    case 'sale_items':
-      requireString(store, row, 'sale_id');
-      requireString(store, row, 'product_id');
-      requireString(store, row, 'product_name');
-      requireNumber(store, row, 'product_price');
-      requireNumber(store, row, 'production_cost');
-      requireNumber(store, row, 'quantity');
-      requireNumber(store, row, 'subtotal');
-      requireString(store, row, 'created_at');
-      return;
-    case 'cash_drawer':
-      requireNumber(store, row, 'denomination');
-      requireNumber(store, row, 'quantity');
-      requireString(store, row, 'updated_at');
-      return;
-    case 'cash_movements':
-      requireString(store, row, 'movement_type');
-      requireString(store, row, 'created_at');
-      return;
-    case 'logo_config':
-      requireString(store, row, 'acronym');
-      requireString(store, row, 'updated_at');
-      return;
-    case 'app_settings':
-      requireBoolean(store, row, 'pos_layout_locked');
-      requireString(store, row, 'updated_at');
-      return;
-    case 'materia_prima':
-      requireString(store, row, 'name');
-      requireString(store, row, 'unit');
-      requireNumber(store, row, 'stock');
-      requireNumber(store, row, 'cost_per_unit');
-      requireString(store, row, 'created_at');
-      requireString(store, row, 'updated_at');
-      return;
-    case 'product_materia_prima':
-      requireString(store, row, 'product_id');
-      requireString(store, row, 'materia_prima_id');
-      requireNumber(store, row, 'quantity');
-      requireBoolean(store, row, 'removable');
-      requireString(store, row, 'created_at');
-      return;
-    case 'combos':
-      requireString(store, row, 'name');
-      requireString(store, row, 'price_type');
-      if (!Array.isArray(row.slots)) {
-        throw new Error(`Hay un registro incompleto en ${store}`);
-      }
-      for (const slot of row.slots) {
-        assertComboSlot(store, slot);
-      }
-      requireBoolean(store, row, 'active');
-      requireString(store, row, 'created_at');
-      requireString(store, row, 'updated_at');
-      return;
-    case 'kds_orders':
-      requireString(store, row, 'sale_number');
-      if (!Array.isArray(row.items)) {
-        throw new Error(`Hay un registro incompleto en ${store}`);
-      }
-      for (const item of row.items) {
-        assertKdsOrderItem(store, item);
-      }
-      requireNumber(store, row, 'total');
-      requireString(store, row, 'status');
-      requireString(store, row, 'created_at');
-      return;
-    case 'price_history':
-      requireString(store, row, 'entity_type');
-      requireString(store, row, 'entity_id');
-      requireString(store, row, 'field');
-      requireNumber(store, row, 'previous_value');
-      requireNumber(store, row, 'new_value');
-      requireString(store, row, 'created_at');
-      return;
-    default:
-      return;
-  }
-}
-
-function assertRecordObject(
-  store: string,
-  value: unknown
-): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`Hay un registro incompleto en ${store}`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function assertComboSlot(store: string, value: unknown): void {
-  const slot = assertRecordObject(store, value);
-  requireString(store, slot, 'id');
-  requireString(store, slot, 'name');
-  requireBoolean(store, slot, 'is_dynamic');
-  if (
-    !Array.isArray(slot.product_ids) ||
-    slot.product_ids.some((id) => !isNonEmptyString(id))
-  ) {
-    throw new Error(`Hay un registro incompleto en ${store}`);
-  }
-  requireString(store, slot, 'default_product_id');
-  requireNumber(store, slot, 'quantity');
-}
-
-function assertKdsOrderItem(store: string, value: unknown): void {
-  const item = assertRecordObject(store, value);
-  requireString(store, item, 'product_name');
-  requireNumber(store, item, 'quantity');
-  requireNumber(store, item, 'product_price');
-}
-
-export function validateImportData(parsed: unknown): ImportPayload {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('El archivo de importación no es válido');
-  }
-  const data = parsed as Record<string, unknown>;
-  const rows = (key: string, required: boolean): unknown[] => {
-    const value = data[key];
-    if (value === undefined) {
-      if (required) throw new Error(`Falta la lista ${key}`);
-      return [];
-    }
-    if (!Array.isArray(value)) {
-      throw new Error(`La lista ${key} no es válida`);
-    }
-    for (const row of value) {
-      if (!row || typeof row !== 'object' || Array.isArray(row)) {
-        throw new Error(`Hay un registro inválido en ${key}`);
-      }
-      assertImportRecord(key, row as Record<string, unknown>);
-    }
-    return value;
-  };
-
-  return {
-    products: rows('products', true),
-    sales: rows('sales', true),
-    sale_items: rows('sale_items', true),
-    cash_drawer: rows('cash_drawer', true),
-    cash_movements: rows('cash_movements', true),
-    logo_config: rows('logo_config', true),
-    materia_prima: rows('materia_prima', false),
-    product_materia_prima: rows('product_materia_prima', false),
-    combos: rows('combos', false),
-    app_settings: rows('app_settings', false),
-    kds_orders: rows('kds_orders', false),
-    price_history: rows('price_history', false),
-  };
-}
-
 export const db = new IndexedDBService();
+
+const DEFAULT_APP_SETTINGS: AppSettings = {
+  id: 'default',
+  pos_layout_locked: false,
+  updated_at: new Date(0).toISOString(),
+};
+
+export async function patchAppSettings(
+  fields: Partial<Omit<AppSettings, 'id' | 'next_sale_number'>>
+): Promise<AppSettings> {
+  return db.runReadWrite(['app_settings'], async (tx) => {
+    const store = tx.objectStore('app_settings');
+    const existing =
+      ((await idbRequest(store.get('default'))) as AppSettings | undefined) || {
+        ...DEFAULT_APP_SETTINGS,
+        updated_at: new Date().toISOString(),
+      };
+    const updated: AppSettings = {
+      ...existing,
+      ...fields,
+      id: 'default',
+      next_sale_number: existing.next_sale_number,
+      updated_at: new Date().toISOString(),
+    };
+    await idbRequest(store.put(updated));
+    return updated;
+  });
+}
+
+export async function raiseNextSaleNumberAbove(maxSaleNumber: number): Promise<void> {
+  await db.runReadWrite(['app_settings'], async (tx) => {
+    const store = tx.objectStore('app_settings');
+    const existing =
+      ((await idbRequest(store.get('default'))) as AppSettings | undefined) || {
+        ...DEFAULT_APP_SETTINGS,
+        updated_at: new Date().toISOString(),
+      };
+    const next = Math.max(existing.next_sale_number || 1, maxSaleNumber + 1);
+    await idbRequest(
+      store.put({
+        ...existing,
+        id: 'default',
+        next_sale_number: next,
+        updated_at: new Date().toISOString(),
+      })
+    );
+  });
+}
 
 export function priceValuesDiffer(previous: number, next: number): boolean {
   return Math.abs(Number(previous) - Number(next)) > 0.0001;

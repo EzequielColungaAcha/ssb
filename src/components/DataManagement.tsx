@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Upload, AlertTriangle, Trash2 } from 'lucide-react';
 import { db } from '../lib/indexeddb';
+import { inspectImportJson } from '../lib/dataBackup';
 
 export function DataManagement() {
   const [importing, setImporting] = useState(false);
@@ -9,11 +10,15 @@ export function DataManagement() {
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [resetting, setResetting] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
 
   const handleExport = async () => {
     try {
       setError(null);
-      const jsonData = await db.exportData();
+      const jsonData = await db.exportData((step) => {
+        setProgress(`Exportando ${step.store}: ${step.done}/${step.total}`);
+      });
+      setProgress(null);
       const blob = new Blob([jsonData], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -39,9 +44,45 @@ export function DataManagement() {
       setImporting(true);
       setError(null);
       const text = await file.text();
-      await db.importData(text);
+      const inspection = inspectImportJson(text);
+      const currentSales = await db.getAll<{ completed_at: string }>('sales');
+      const counts = `Productos ${inspection.counts.products}, ventas ${inspection.counts.sales}, líneas ${inspection.counts.sale_items}, caja ${inspection.counts.cash_drawer}.`;
+      const warningText =
+        inspection.warnings.length > 0
+          ? `\n${inspection.warnings.join('\n')}`
+          : '';
+      const confirmed = window.confirm(
+        `Se reemplaza todo el negocio.\n${counts}${warningText}\nVentas actuales: ${currentSales.length}.`
+      );
+      if (!confirmed) return;
+      let confirmReplaceNewer = false;
+      try {
+        await db.importData(text, {
+          onProgress: (step) => {
+            setProgress(`Importando ${step.store}: ${step.done}/${step.total}`);
+          },
+        });
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message.includes('más recientes')
+        ) {
+          confirmReplaceNewer = window.confirm(
+            `${error.message}\nVentas actuales: ${currentSales.length}. Ventas de la copia: ${inspection.counts.sales}.`
+          );
+          if (!confirmReplaceNewer) throw error;
+          await db.importData(text, {
+            confirmReplaceNewer: true,
+            onProgress: (step) => {
+              setProgress(`Importando ${step.store}: ${step.done}/${step.total}`);
+            },
+          });
+        } else {
+          throw error;
+        }
+      }
       setSuccess(
-        'Datos importados correctamente. Recargá la página para ver los cambios.'
+        `Datos importados correctamente. ${counts} Recargá la página para ver los cambios.`
       );
       setTimeout(() => {
         window.location.reload();
@@ -94,6 +135,11 @@ export function DataManagement() {
       >
         Exportá e importá todos los datos de la aplicación en formato JSON
       </p>
+      {progress && (
+        <p className='text-sm mb-4' style={{ color: 'var(--color-text)' }}>
+          {progress}
+        </p>
+      )}
 
       <div className='space-y-4'>
         <button

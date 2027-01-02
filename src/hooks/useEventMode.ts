@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppSettings, db } from '../lib/indexeddb';
+import { AppSettings, db, patchAppSettings } from '../lib/indexeddb';
 import {
   eventModeFromSettings,
   notifyEventModeChanged,
@@ -53,18 +53,7 @@ export function useEventMode() {
 
   const writeEventMode = useCallback(
     async (enabled: boolean) => {
-      await db.init();
-      const settings = await db.get<AppSettings>('app_settings', 'default');
-      const updatedSettings: AppSettings = {
-        ...(settings || {
-          id: 'default',
-          pos_layout_locked: false,
-          updated_at: new Date().toISOString(),
-        }),
-        event_mode: enabled,
-        updated_at: new Date().toISOString(),
-      };
-      await db.put('app_settings', updatedSettings);
+      await patchAppSettings({ event_mode: enabled });
       const confirmed = await readEventModeFromDb();
       loadedRef.current = true;
       setEventMode(confirmed);

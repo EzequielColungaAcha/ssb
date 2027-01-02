@@ -12,7 +12,7 @@ import {
   BusinessRecord,
   activateBusiness,
   deleteBusiness,
-  ensureActiveBusiness,
+  bootBusinessSession,
   getActiveBusiness,
   listBusinesses,
 } from '../lib/businessRegistry';
@@ -71,7 +71,8 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
     setConfirmText('');
     setDeleteError(null);
     try {
-      const active = await ensureActiveBusiness();
+      const session = await bootBusinessSession();
+      const active = session.active;
       if (bootId !== bootIdRef.current) return;
       if (!active) {
         setBusiness(null);
@@ -93,9 +94,7 @@ export function BusinessProvider({ children }: { children: ReactNode }) {
       setBusiness(active);
       setFailedBusiness(null);
       failedBootRef.current = { id: null, count: 0 };
-      const rows = await listBusinesses();
-      if (bootId !== bootIdRef.current) return;
-      setBusinesses(rows);
+      setBusinesses(session.businesses);
     } catch (error) {
       if (bootId !== bootIdRef.current) return;
       console.error('Error al abrir el negocio activo:', error);

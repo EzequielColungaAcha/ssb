@@ -128,6 +128,6 @@ describe('import, metrics, version and statistics day', () => {
     });
     assert.ok(range);
     assert.equal(range.start.getHours(), 8);
-    assert.equal(range.end.getHours(), 7);
+    assert.equal(range.end.getHours(), 8);
   });
 });

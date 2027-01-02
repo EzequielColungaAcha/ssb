@@ -233,11 +233,11 @@ export function openExistingDatabaseAtVersion(
         request.transaction?.abort();
         return;
       }
-      if (!request.transaction) {
-        request.transaction?.abort();
+      const upgradeTx = request.transaction;
+      if (!upgradeTx) {
         return;
       }
-      upgrade(request.result, request.transaction);
+      upgrade(request.result, upgradeTx);
     };
     request.onblocked = () => {
       if (settled) return;
@@ -317,11 +317,11 @@ export function createBusinessDatabase(
         return;
       }
       created = true;
-      if (!request.transaction) {
-        request.transaction?.abort();
+      const createTx = request.transaction;
+      if (!createTx) {
         return;
       }
-      upgrade(request.result, request.transaction);
+      upgrade(request.result, createTx);
     };
     request.onblocked = () => {
       if (settled) return;

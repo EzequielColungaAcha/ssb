@@ -4,6 +4,9 @@ import './lib/randomUUID';
 import App from './App.tsx';
 import './index.css';
 import { announceClientReady, requestAppUpdateReload } from './lib/appUpdate';
+import { installMeasureCounters } from './lib/measureCommits';
+
+installMeasureCounters();
 
 declare global {
   interface Window {

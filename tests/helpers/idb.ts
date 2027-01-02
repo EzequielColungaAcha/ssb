@@ -9,10 +9,14 @@ import {
   type Product,
   type ProductMateriaPrima,
 } from '../../src/lib/indexeddb.ts';
+import { clearImportLocksForTests } from '../../src/lib/importLock.ts';
+import { resetKdsQueueForTests } from '../../src/lib/kdsQueue.ts';
 
 export const TEST_DB = 'POS_DB_audit_test';
 
 export async function resetTestDatabase(): Promise<void> {
+  clearImportLocksForTests();
+  resetKdsQueueForTests();
   db.close();
   await new Promise<void>((resolve, reject) => {
     const request = indexedDB.deleteDatabase(TEST_DB);

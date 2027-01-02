@@ -1,20 +1,5 @@
-import {
-  db,
-  resolveKdsMode,
-  type AppSettings,
-  type KDSOrder,
-  type Sale,
-  type SaleItem,
-} from './indexeddb';
-import {
-  KDS_POST_WITHOUT_ID_MESSAGE,
-  markSaleKdsPostWithoutId,
-  markSaleKdsSync,
-  readPersistedSaleForKds,
-  persistedKdsOrderId,
-  saleBlocksRepeatKdsPost,
-  usableKdsOrderId,
-} from './saleCheckout';
+import { type Sale, type SaleItem } from './indexeddb';
+import { readPersistedSaleForKds } from './saleCheckout';
 
 export interface SaleKdsItemPayload {
   line_id?: string;
@@ -95,18 +80,6 @@ export async function buildCurrentSaleKdsPayload(
   return buildSaleKdsPayload(persisted.sale, persisted.items);
 }
 
-async function existingLocalOrderId(sale: Sale): Promise<string | undefined> {
-  const storedId = persistedKdsOrderId(sale);
-  if (storedId) return storedId;
-  if (!db.hasStore('kds_orders')) return undefined;
-  const orders = await db.getAllByIndex<KDSOrder>(
-    'kds_orders',
-    'sale_number',
-    sale.sale_number
-  );
-  return usableKdsOrderId(orders[0]?.id);
-}
-
 async function withSaleResendLock<T>(
   saleId: string,
   work: () => Promise<T>
@@ -131,98 +104,9 @@ async function resendPersistedSale(
   saleId: string,
   fetchImpl: typeof fetch
 ): Promise<{ ok: boolean; message: string }> {
-  const persisted = await readPersistedSaleForKds(saleId);
-  if (!persisted) {
-    return { ok: false, message: 'Venta no encontrada' };
-  }
-  const { sale, items } = persisted;
-  const settings = await db.get<AppSettings>('app_settings', 'default');
-  const mode = resolveKdsMode(settings);
-
-  if (mode === 'off') {
-    return { ok: false, message: 'KDS no está habilitado' };
-  }
-  if (mode === 'server' && !settings?.kds_url) {
-    return { ok: false, message: 'No hay URL de servidor KDS configurada' };
-  }
-
-  const payload = buildSaleKdsPayload(sale, items);
-  const storedOrderId = persistedKdsOrderId(sale);
-
-  if (mode === 'local') {
-    const orderId = (await existingLocalOrderId(sale)) || crypto.randomUUID();
-    const localOrder: KDSOrder = {
-      id: orderId,
-      ...payload,
-      status: 'pending',
-    };
-    await db.put('kds_orders', localOrder);
-    await markSaleKdsSync(sale.id, 'synced', orderId);
-    return {
-      ok: true,
-      message: `Venta #${sale.sale_number} enviada a KDS correctamente`,
-    };
-  }
-
-  const kdsUrl = settings!.kds_url!;
-  if (saleBlocksRepeatKdsPost(sale)) {
-    return { ok: false, message: KDS_POST_WITHOUT_ID_MESSAGE };
-  }
-  if (storedOrderId) {
-    try {
-      const response = await fetchImpl(
-        `${kdsUrl}/api/orders/${storedOrderId}`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        }
-      );
-      if (!response.ok) {
-        await markSaleKdsSync(sale.id, 'failed', storedOrderId);
-        return { ok: false, message: `Error al enviar a KDS: ${response.statusText}` };
-      }
-      await markSaleKdsSync(sale.id, 'synced', storedOrderId);
-      return {
-        ok: true,
-        message: `Venta #${sale.sale_number} enviada a KDS correctamente`,
-      };
-    } catch {
-      await markSaleKdsSync(sale.id, 'failed', storedOrderId);
-      return { ok: false, message: 'Error al enviar la venta a KDS' };
-    }
-  }
-
-  try {
-    const response = await fetchImpl(`${kdsUrl}/api/orders`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok) {
-      await markSaleKdsSync(sale.id, 'failed');
-      return { ok: false, message: `Error al enviar a KDS: ${response.statusText}` };
-    }
-    let orderId: string | undefined;
-    try {
-      const body = await response.json();
-      orderId = usableKdsOrderId(body?.order?.id) || usableKdsOrderId(body?.id);
-    } catch {
-      orderId = undefined;
-    }
-    if (!orderId) {
-      await markSaleKdsPostWithoutId(sale.id);
-      return { ok: false, message: KDS_POST_WITHOUT_ID_MESSAGE };
-    }
-    await markSaleKdsSync(sale.id, 'synced', orderId);
-    return {
-      ok: true,
-      message: `Venta #${sale.sale_number} enviada a KDS correctamente`,
-    };
-  } catch {
-    await markSaleKdsSync(sale.id, 'failed');
-    return { ok: false, message: 'Error al enviar la venta a KDS' };
-  }
+  const { sendSaleThroughQueue } = await import('./kdsQueue');
+  const result = await sendSaleThroughQueue(saleId, fetchImpl);
+  return { ok: result.ok, message: result.message };
 }
 
 export async function resendSaleToKds(

@@ -19,7 +19,7 @@ import { DeleteBusinessSection } from './DeleteBusinessSection';
 import { useBusiness } from '../contexts/BusinessContext';
 import { syncActiveBranding } from '../lib/businessRegistry';
 import { ViewLoader } from './LoadingScreen';
-import { db, AppSettings, KdsMode, resolveKdsMode } from '../lib/indexeddb';
+import { db, AppSettings, KdsMode, resolveKdsMode, patchAppSettings } from '../lib/indexeddb';
 import { compressLogoFile } from '../lib/logoImage';
 import { isRemoteVersionNewer } from '../lib/versionCompare';
 import {
@@ -27,6 +27,7 @@ import {
   waitForServiceWorkerActivation,
 } from '../lib/appUpdate';
 import { isPosBusy } from '../lib/posBusy';
+import { bumpCatalogEpoch } from '../lib/catalogEpoch';
 
 // Helper function to calculate contrast color (black or white) based on background luminance
 function getContrastColor(hexColor: string): string {
@@ -60,6 +61,33 @@ export function SettingsView() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasLoadedRef = useRef(false);
+  const saveChainRef = useRef(Promise.resolve());
+  const latestSaveRef = useRef({
+    colors: themeConfig,
+    acronym: logoConfig.acronym,
+    logoImage: logoConfig.logo_image as string | undefined,
+    businessName: business.name,
+    kdsMode: 'off' as KdsMode,
+    kdsUrl: 'http://192.168.1.100:3001',
+    deliveryCharge: 0,
+    freeDeliveryThreshold: 0,
+    updateUrl: '',
+    theme,
+    logoConfig,
+  });
+  const lastSavedColorsRef = useRef(themeConfig);
+  const lastSavedRef = useRef({
+    colors: themeConfig,
+    acronym: logoConfig.acronym,
+    logoImage: logoConfig.logo_image as string | undefined,
+    businessName: business.name,
+    kdsMode: 'off' as KdsMode,
+    kdsUrl: 'http://192.168.1.100:3001',
+    deliveryCharge: 0,
+    freeDeliveryThreshold: 0,
+    updateUrl: '',
+  });
+  const saveGenerationRef = useRef(0);
 
   // Track if user has modified any field (triggers save on change)
   const hasUserModifiedRef = useRef(false);
@@ -67,6 +95,7 @@ export function SettingsView() {
   // Helper to mark form as modified
   const markModified = () => {
     hasUserModifiedRef.current = true;
+    saveGenerationRef.current += 1;
   };
 
   // Store functions in refs to avoid dependency issues
@@ -110,6 +139,14 @@ export function SettingsView() {
         setDeliveryCharge(loadedDeliveryCharge);
         setFreeDeliveryThreshold(loadedFreeDeliveryThreshold);
         setUpdateUrl(loadedUpdateUrl);
+        lastSavedRef.current = {
+          ...lastSavedRef.current,
+          kdsMode: loadedKdsMode,
+          kdsUrl: loadedKdsUrl,
+          deliveryCharge: loadedDeliveryCharge,
+          freeDeliveryThreshold: loadedFreeDeliveryThreshold,
+          updateUrl: loadedUpdateUrl,
+        };
 
         // Mark as initialized after React has processed state updates
         setTimeout(() => {
@@ -124,118 +161,148 @@ export function SettingsView() {
     loadSettings();
   }, []);
 
+  latestSaveRef.current = {
+    colors,
+    acronym,
+    logoImage,
+    businessName,
+    kdsMode,
+    kdsUrl,
+    deliveryCharge,
+    freeDeliveryThreshold,
+    updateUrl,
+    theme,
+    logoConfig,
+  };
+
+  const persistSettingsRef = useRef<(showToast: boolean) => Promise<void>>(
+    async () => undefined
+  );
+
+  const persistSettings = async (showToast: boolean) => {
+    const snapshot = latestSaveRef.current;
+    const generation = saveGenerationRef.current;
+    const saved = lastSavedRef.current;
+    const colorsChanged =
+      JSON.stringify(snapshot.colors) !== JSON.stringify(saved.colors);
+    const logoChanged =
+      snapshot.acronym !== saved.acronym || snapshot.logoImage !== saved.logoImage;
+    const nameChanged = snapshot.businessName.trim() !== saved.businessName.trim();
+    const settingsChanged =
+      snapshot.kdsMode !== saved.kdsMode ||
+      snapshot.kdsUrl !== saved.kdsUrl ||
+      snapshot.deliveryCharge !== saved.deliveryCharge ||
+      snapshot.freeDeliveryThreshold !== saved.freeDeliveryThreshold ||
+      snapshot.updateUrl !== saved.updateUrl;
+
+    if (colorsChanged) {
+      await updateThemeConfigRef.current(snapshot.colors, { syncKds: false });
+    }
+    if (logoChanged) {
+      await updateLogoConfigRef.current({
+        acronym: snapshot.acronym,
+        logo_image: snapshot.logoImage,
+      });
+    }
+    const trimmedName = snapshot.businessName.trim();
+    if (nameChanged && trimmedName) {
+      await syncActiveBranding({ name: trimmedName });
+      applyLocal({ name: trimmedName });
+    }
+    if (settingsChanged) {
+      await patchAppSettings({
+        kds_mode: snapshot.kdsMode,
+        kds_enabled: snapshot.kdsMode === 'server',
+        kds_url: snapshot.kdsUrl,
+        delivery_charge: snapshot.deliveryCharge,
+        free_delivery_threshold: snapshot.freeDeliveryThreshold,
+        update_url: snapshot.updateUrl || undefined,
+      });
+    }
+    if (colorsChanged && snapshot.kdsMode === 'server' && snapshot.kdsUrl) {
+      await syncThemeToKDS(snapshot.colors, snapshot.theme);
+    }
+    lastSavedColorsRef.current = snapshot.colors;
+    lastSavedRef.current = {
+      colors: snapshot.colors,
+      acronym: snapshot.acronym,
+      logoImage: snapshot.logoImage,
+      businessName: snapshot.businessName,
+      kdsMode: snapshot.kdsMode,
+      kdsUrl: snapshot.kdsUrl,
+      deliveryCharge: snapshot.deliveryCharge,
+      freeDeliveryThreshold: snapshot.freeDeliveryThreshold,
+      updateUrl: snapshot.updateUrl,
+    };
+    if (saveGenerationRef.current === generation) {
+      hasUserModifiedRef.current = false;
+    }
+    bumpCatalogEpoch();
+    if (showToast) toast.success(t.settings.successSaving);
+  };
+  persistSettingsRef.current = persistSettings;
+
+  const enqueueSave = (showToast: boolean) => {
+    saveChainRef.current = saveChainRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        if (!hasUserModifiedRef.current) return;
+        setSaving(true);
+        try {
+          await persistSettingsRef.current(showToast);
+        } catch (error) {
+          console.error('Error saving settings:', error);
+          if (showToast) toast.error(t.settings.errorSaving);
+        } finally {
+          setSaving(false);
+        }
+      });
+    return saveChainRef.current;
+  };
+  const enqueueSaveRef = useRef(enqueueSave);
+  enqueueSaveRef.current = enqueueSave;
+
   // Auto-save with debounce when user modifies any field
   useEffect(() => {
-    // Don't save until initialized and user has made changes
     if (!isInitialized || !hasUserModifiedRef.current) return;
 
     if (saveTimeoutRef.current) {
       clearTimeout(saveTimeoutRef.current);
     }
 
-    saveTimeoutRef.current = setTimeout(async () => {
-      setSaving(true);
-      try {
-        await updateThemeConfigRef.current(colors);
-        if (
-          acronym !== logoConfig.acronym ||
-          logoImage !== logoConfig.logo_image
-        ) {
-          await updateLogoConfigRef.current({ acronym, logo_image: logoImage });
-        }
-        const trimmedName = businessName.trim();
-        if (trimmedName) {
-          await syncActiveBranding({ name: trimmedName });
-          applyLocal({ name: trimmedName });
-        }
-        await db.init();
-        const existingSettings = (await db.get<AppSettings>(
-          'app_settings',
-          'default'
-        )) || {
-          id: 'default',
-          pos_layout_locked: false,
-          updated_at: new Date().toISOString(),
-        };
-
-        const updatedSettings: AppSettings = {
-          ...existingSettings,
-          kds_mode: kdsMode,
-          kds_enabled: kdsMode === 'server', // keep legacy field in sync
-          kds_url: kdsUrl,
-          delivery_charge: deliveryCharge,
-          free_delivery_threshold: freeDeliveryThreshold,
-          update_url: updateUrl || undefined,
-          updated_at: new Date().toISOString(),
-        };
-        await db.put('app_settings', updatedSettings);
-
-        // Sync theme to KDS after settings are saved using latest colors/mode
-        if (kdsMode === 'server' && kdsUrl) {
-          await syncThemeToKDS(colors, theme);
-        }
-
-        // Reset modified flag after successful save
-        hasUserModifiedRef.current = false;
-        
-        toast.success(t.settings.successSaving);
-      } catch (error) {
-        console.error('Error saving settings:', error);
-        toast.error(t.settings.errorSaving);
-      } finally {
-        setSaving(false);
-      }
+    saveTimeoutRef.current = setTimeout(() => {
+      void enqueueSaveRef.current(true);
     }, 500);
 
     return () => {
       if (saveTimeoutRef.current) {
         clearTimeout(saveTimeoutRef.current);
-        if (hasUserModifiedRef.current) {
-          void (async () => {
-            try {
-              await updateThemeConfigRef.current(colors);
-              if (
-                acronym !== logoConfig.acronym ||
-                logoImage !== logoConfig.logo_image
-              ) {
-                await updateLogoConfigRef.current({
-                  acronym,
-                  logo_image: logoImage,
-                });
-              }
-              const trimmedName = businessName.trim();
-              if (trimmedName) {
-                await syncActiveBranding({ name: trimmedName });
-                applyLocal({ name: trimmedName });
-              }
-              await db.init();
-              const existingSettings = (await db.get<AppSettings>(
-                'app_settings',
-                'default'
-              )) || {
-                id: 'default',
-                pos_layout_locked: false,
-                updated_at: new Date().toISOString(),
-              };
-              await db.put('app_settings', {
-                ...existingSettings,
-                kds_mode: kdsMode,
-                kds_enabled: kdsMode === 'server',
-                kds_url: kdsUrl,
-                delivery_charge: deliveryCharge,
-                free_delivery_threshold: freeDeliveryThreshold,
-                update_url: updateUrl || undefined,
-                updated_at: new Date().toISOString(),
-              });
-              hasUserModifiedRef.current = false;
-            } catch (error) {
-              console.error('Error saving settings on leave:', error);
-            }
-          })();
-        }
+        saveTimeoutRef.current = null;
       }
     };
-  }, [isInitialized, colors, acronym, logoImage, businessName, kdsMode, kdsUrl, deliveryCharge, freeDeliveryThreshold, updateUrl, syncThemeToKDS, theme, applyLocal, logoConfig]);
+  }, [isInitialized, colors, acronym, logoImage, businessName, kdsMode, kdsUrl, deliveryCharge, freeDeliveryThreshold, updateUrl]);
+
+  useEffect(() => {
+    const flush = () => {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      if (hasUserModifiedRef.current) {
+        void enqueueSaveRef.current(false);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', flush);
+      flush();
+    };
+  }, []);
 
   const handleColorChange = (
     mode: 'light' | 'dark',

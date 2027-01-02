@@ -17,6 +17,7 @@ import {
   selectRecoverableCandidates,
   transactionComplete,
 } from './existingDatabase';
+import { assertImportUnlocked } from './importLock';
 
 const REGISTRY_NAME = 'POS_REGISTRY';
 const REGISTRY_VERSION = 1;
@@ -250,6 +251,7 @@ async function inspectRecoverableDatabase(
 async function recoverOrphanBusinesses(): Promise<{
   inspectionFailed: boolean;
   inspectionError: unknown;
+  businesses: BusinessRecord[];
 }> {
   const registered = await listBusinesses();
   const pending = await listPendingDbNames();
@@ -279,7 +281,7 @@ async function recoverOrphanBusinesses(): Promise<{
     }
   }
   if (recovered.length === 0) {
-    return { inspectionFailed, inspectionError };
+    return { inspectionFailed, inspectionError, businesses: registered };
   }
 
   await runRegistryWrite((transaction) => {
@@ -355,28 +357,40 @@ async function recoverOrphanBusinesses(): Promise<{
     };
   });
 
-  return { inspectionFailed, inspectionError };
+  return {
+    inspectionFailed,
+    inspectionError,
+    businesses: await listBusinesses(),
+  };
 }
 
-export async function ensureActiveBusiness(): Promise<BusinessRecord | null> {
+export async function bootBusinessSession(): Promise<{
+  active: BusinessRecord | null;
+  businesses: BusinessRecord[];
+}> {
   const recovery = await recoverOrphanBusinesses();
-
-  const existing = await listBusinesses();
+  const existing = recovery.businesses;
   if (existing.length === 0) {
     if (recovery.inspectionFailed) {
       throw recovery.inspectionError instanceof Error
         ? recovery.inspectionError
         : new Error('No se pudo inspeccionar una base de negocio.');
     }
-    return null;
+    return { active: null, businesses: [] };
   }
 
-  const active = await getActiveBusiness();
-  if (!active) return null;
+  const storedActiveId = await readActiveId();
+  const activeId = chooseActiveBusinessId(existing, storedActiveId);
+  const active = existing.find((business) => business.id === activeId) ?? null;
+  if (active && storedActiveId !== active.id) {
+    await setActiveBusiness(active.id);
+  }
+  return { active, businesses: existing };
+}
 
-  const activeId = await readActiveId();
-  if (activeId !== active.id) await setActiveBusiness(active.id);
-  return active;
+export async function ensureActiveBusiness(): Promise<BusinessRecord | null> {
+  const session = await bootBusinessSession();
+  return session.active;
 }
 
 async function writePendingCreation(business: BusinessRecord): Promise<void> {
@@ -452,7 +466,35 @@ export async function createBusiness(input: {
   return business;
 }
 
-export async function activateBusiness(id: string): Promise<void> {
+export async function activateBusiness(
+  id: string,
+  options?: { confirmCart?: boolean }
+): Promise<void> {
+  const { isPosCheckoutBusy, isPosCartOpen } = await import('./posBusy');
+  if (isPosCheckoutBusy()) {
+    throw new Error('Hay un cobro en curso');
+  }
+  if (isPosCartOpen() && !options?.confirmCart) {
+    throw new Error('Hay un pedido abierto');
+  }
+  await db.init();
+  assertImportUnlocked(db.databaseName);
+  try {
+    const settings = await db.get<{
+      import_lock_owner?: string;
+      import_lock_expires_at?: number;
+    }>('app_settings', 'default');
+    if (
+      settings?.import_lock_owner &&
+      (settings.import_lock_expires_at || 0) > Date.now()
+    ) {
+      throw new Error('Hay una importación en curso');
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Hay una importación en curso') {
+      throw error;
+    }
+  }
   await setActiveBusiness(id);
   db.close();
   window.location.reload();

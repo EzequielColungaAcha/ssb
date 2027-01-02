@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { useCombo } from '../hooks/useCombo';
 import { useProducts } from '../hooks/useProducts';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
-import { Combo, ComboSlot, AppSettings, db } from '../lib/indexeddb';
+import { Combo, ComboSlot, AppSettings, db, patchAppSettings } from '../lib/indexeddb';
 import { formatPrice } from '../lib/utils';
 import {
   applyDiscount,
@@ -33,7 +33,7 @@ interface SlotFormData {
 export function CombosView() {
   const { combos, addCombo, updateCombo, deleteCombo, loading } = useCombo();
   const { products } = useProducts();
-  const { getProductMateriaPrima, materiaPrima } = useMateriaPrima();
+  const { getProductMateriaPrimaCached, materiaPrima } = useMateriaPrima();
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formData, setFormData] = useState({
@@ -74,14 +74,8 @@ export function CombosView() {
   const toggleCombosVisibility = useCallback(async () => {
     try {
       await db.init();
-      const settings = await db.get<AppSettings>('app_settings', 'default');
       const newValue = !hideCombos;
-      const updatedSettings: AppSettings = {
-        ...(settings || { id: 'default', pos_layout_locked: false, updated_at: new Date().toISOString() }),
-        hide_combos: newValue,
-        updated_at: new Date().toISOString(),
-      };
-      await db.put('app_settings', updatedSettings);
+      await patchAppSettings({ hide_combos: newValue });
       setHideCombos(newValue);
       toast.success(newValue ? 'Combos ocultos en POS' : 'Combos visibles en POS');
     } catch (error) {
@@ -378,14 +372,11 @@ export function CombosView() {
 
   const exportCombosForWeb = async () => {
     try {
-      const exportData = await Promise.all(
-        combos
+      const exportData = combos
           .filter((c) => c.active)
-          .map(async (combo) => {
-            const slotsData = await Promise.all(
-              combo.slots.map(async (slot) => {
-                const slotProducts = await Promise.all(
-                  slot.product_ids.map(async (productId) => {
+          .map((combo) => {
+            const slotsData = combo.slots.map((slot) => {
+                const slotProducts = slot.product_ids.map((productId) => {
                     const product = products.find((p) => p.id === productId);
                     if (!product) return null;
 
@@ -399,7 +390,7 @@ export function CombosView() {
                       price_per_unit?: number;
                     }> = [];
                     if (product.uses_materia_prima) {
-                      const productIngredients = await getProductMateriaPrima(
+                      const productIngredients = getProductMateriaPrimaCached(
                         productId
                       );
                       ingredients = productIngredients
@@ -434,8 +425,7 @@ export function CombosView() {
                       price: product.price,
                       ingredients,
                     };
-                  })
-                );
+                  });
 
                 return {
                   id: slot.id,
@@ -445,8 +435,7 @@ export function CombosView() {
                   default_product_id: slot.default_product_id,
                   products: slotProducts.filter(Boolean),
                 };
-              })
-            );
+              });
 
             return {
               id: combo.id,
@@ -459,8 +448,7 @@ export function CombosView() {
               discount_value: combo.discount_value,
               slots: slotsData,
             };
-          })
-      );
+          });
 
       const jsonString = JSON.stringify(exportData, null, 2);
       const blob = new Blob([jsonString], { type: 'application/json' });

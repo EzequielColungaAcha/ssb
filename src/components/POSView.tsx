@@ -1,4 +1,6 @@
 import React, {
+  Profiler,
+  memo,
   useState,
   useEffect,
   useCallback,
@@ -58,14 +60,13 @@ import {
   KDSOrder,
   KDSOrderItem,
   resolveKdsMode,
+  patchAppSettings,
 } from '../lib/indexeddb';
 import { useProducts } from '../hooks/useProducts';
 import {
   applySaleEdit,
   checkoutSale,
   KDS_POST_WITHOUT_ID_MESSAGE,
-  listPendingKdsSales,
-  markSaleKdsPostWithoutId,
   markSaleKdsSync,
   persistedKdsOrderId,
   readPersistedSaleForKds,
@@ -75,8 +76,8 @@ import {
   updateSaleMeta,
   usableKdsOrderId,
 } from '../lib/saleCheckout';
-import { buildCurrentSaleKdsPayload } from '../lib/kdsResend';
 import { putKdsOrderEdit } from '../lib/kdsEditSync';
+import { assertImportUnlocked } from '../lib/importLock';
 import { planSaleEdit } from '../lib/saleEditMatch';
 import {
   availableRecipeStock,
@@ -84,12 +85,24 @@ import {
   snapshotFromCatalog,
   type StockLine,
 } from '../lib/saleStock';
-import { setPosCartOpen, setPosCheckoutBusy } from '../lib/posBusy';
-import { useCashDrawer, ChangeBreakdown } from '../hooks/useCashDrawer';
+import { setPosBusyState } from '../lib/posBusy';
+import { useCashDrawer } from '../hooks/useCashDrawer';
+import { findOptimalChange } from '../lib/cashChange';
+import {
+  cartSubtotalMinor,
+  cartTotalPesos,
+  withDeliveryMinor,
+} from '../lib/cartTotal';
+import { amountToMinor, minorToPesosNumber } from '../lib/money';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
 import { useCombo, ComboSelection } from '../hooks/useCombo';
 import { useTheme } from '../contexts/ThemeContext';
 import { formatPrice, formatNumber } from '../lib/utils';
+import {
+  kdsReconnectDelayMs,
+  notifyLocalKdsChange,
+  subscribeLocalKdsChange,
+} from '../lib/kdsLocalNotice';
 import {
   capitalizeCustomerName,
   formatScheduledTimeInput,
@@ -102,6 +115,17 @@ import {
   resolveComboPrice,
 } from '../lib/pricing';
 import { ViewLoader } from './LoadingScreen';
+import { PosCustomerNameField } from './pos/PosCustomerNameField';
+import {
+  SSB_MEASURE,
+  countCardCommit,
+  countPosCommit,
+} from '../lib/measureCommits';
+import {
+  CATALOG_STAMP_KEY,
+  readCatalogEpoch,
+  readCatalogStamp,
+} from '../lib/catalogEpoch';
 
 interface VariableIngredientSelection {
   materia_prima_id: string;
@@ -139,29 +163,40 @@ interface IngredientInfo {
 
 const BILLS = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
 
+const POINTER_SENSOR_OPTIONS = {
+  activationConstraint: { distance: 8 },
+};
+const TOUCH_SENSOR_OPTIONS = {
+  activationConstraint: { delay: 150, tolerance: 5 },
+};
+const KEYBOARD_SENSOR_OPTIONS = {
+  coordinateGetter: sortableKeyboardCoordinates,
+};
+
 interface SortableProductItemProps {
   product: Product;
   isLocked: boolean;
   onAddToCart: (product: Product) => void;
   onLongPress: (product: Product) => void;
-  getStock: (product: Product) => number;
+  stockCount: number;
   displayPrice: number;
   hasRemovableIngredients: boolean;
   isOutOfStock: boolean;
 }
 
-function SortableProductItem({
+const SortableProductItem = memo(function SortableProductItem({
   product,
   isLocked,
   onAddToCart,
   onLongPress,
-  getStock,
+  stockCount,
   displayPrice,
   hasRemovableIngredients,
   isOutOfStock,
 }: SortableProductItemProps) {
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isLongPress = useRef(false);
+  const pointerStart = useRef<{ x: number; y: number } | null>(null);
 
   const {
     attributes,
@@ -180,11 +215,12 @@ function SortableProductItem({
     transform: CSS.Transform.toString(transform),
     transition,
     opacity: isDragging ? 0.5 : 1,
-    touchAction: isLocked ? 'auto' : 'none',
+    touchAction: isLocked ? 'pan-y' : 'none',
   };
 
-  const handlePointerDown = () => {
+  const handlePointerDown = (event: React.PointerEvent) => {
     isLongPress.current = false;
+    pointerStart.current = { x: event.clientX, y: event.clientY };
     longPressTimer.current = setTimeout(() => {
       isLongPress.current = true;
       onLongPress(product);
@@ -209,11 +245,29 @@ function SortableProductItem({
     }
   };
 
-  return (
+  const handlePointerCancel = () => {
+    if (longPressTimer.current) {
+      clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+    isLongPress.current = false;
+  };
+
+  React.useEffect(() => {
+    return () => {
+      if (longPressTimer.current) {
+        clearTimeout(longPressTimer.current);
+        longPressTimer.current = null;
+      }
+    };
+  }, []);
+
+  const card = (
     <div
       ref={setNodeRef}
       style={style}
       className='relative h-full'
+      data-ssb-card={product.id}
       {...(isLocked ? {} : { ...attributes, ...listeners })}
     >
       <button
@@ -224,6 +278,23 @@ function SortableProductItem({
         onPointerUp={isLocked && !isOutOfStock ? handlePointerUp : undefined}
         onPointerLeave={
           isLocked && !isOutOfStock ? handlePointerLeave : undefined
+        }
+        onPointerCancel={
+          isLocked && !isOutOfStock ? handlePointerCancel : undefined
+        }
+        onPointerMove={
+          isLocked && !isOutOfStock
+            ? (event) => {
+                const start = pointerStart.current;
+                if (!start) return;
+                if (
+                  Math.abs(event.clientX - start.x) > 8 ||
+                  Math.abs(event.clientY - start.y) > 8
+                ) {
+                  handlePointerCancel();
+                }
+              }
+            : undefined
         }
         onClick={
           isLocked && !isOutOfStock
@@ -273,13 +344,19 @@ function SortableProductItem({
             {formatPrice(displayPrice)}
           </div>
           <div className='text-sm opacity-90'>
-            Stock: {formatNumber(getStock(product))}
+            Stock: {formatNumber(stockCount)}
           </div>
         </div>
       </button>
     </div>
   );
-}
+  if (!SSB_MEASURE) return card;
+  return (
+    <Profiler id={`card-${product.id}`} onRender={countCardCommit}>
+      {card}
+    </Profiler>
+  );
+});
 
 interface SortableComboItemProps {
   combo: Combo;
@@ -290,7 +367,7 @@ interface SortableComboItemProps {
   displayPrice: number;
 }
 
-function SortableComboItem({
+const SortableComboItem = memo(function SortableComboItem({
   combo,
   isLocked,
   onOpenComboModal,
@@ -315,7 +392,7 @@ function SortableComboItem({
     transform: CSS.Transform.toString(transform),
     transition,
     opacity: isDragging ? 0.5 : 1,
-    touchAction: isLocked ? 'auto' : 'none',
+    touchAction: isLocked ? 'pan-y' : 'none',
   };
 
   return (
@@ -382,7 +459,7 @@ function SortableComboItem({
       </button>
     </div>
   );
-}
+});
 
 interface SortableCategoryProps {
   category: string;
@@ -390,7 +467,7 @@ interface SortableCategoryProps {
   children: React.ReactNode;
 }
 
-function SortableCategory({
+const SortableCategory = memo(function SortableCategory({
   category,
   isLocked,
   children,
@@ -423,7 +500,7 @@ function SortableCategory({
         }`}
         style={{
           color: 'var(--color-text)',
-          touchAction: isLocked ? 'auto' : 'none',
+          touchAction: isLocked ? 'pan-y' : 'none',
         }}
       >
         {category}
@@ -431,17 +508,293 @@ function SortableCategory({
       {children}
     </div>
   );
-}
+});
+
+const getBurgerType = (productName: string): 'simple' | 'double' | 'triple' => {
+  const lower = productName.toLowerCase();
+  if (lower.includes('triple')) return 'triple';
+  if (lower.includes('simple')) return 'simple';
+  return 'double';
+};
+
+const PosCatalogGrid = memo(function PosCatalogGrid({
+  categories,
+  selectedCategory,
+  selectedBurgerType,
+  sortedCombos,
+  productsById,
+  productsByCategory,
+  isLayoutLocked,
+  showPayment,
+  onAddToCart,
+  onOpenComboModal,
+  getProductStock,
+  getDisplayPrice,
+  productsWithRemovableIngredients,
+  productStocksReady,
+  comboStockStatus,
+  comboStockCounts,
+  comboDisplayPrices,
+}: {
+  categories: string[];
+  selectedCategory: string | null;
+  selectedBurgerType: 'simple' | 'double' | 'triple' | null;
+  sortedCombos: Combo[];
+  productsById: Map<string, Product>;
+  productsByCategory: Map<string, Product[]>;
+  isLayoutLocked: boolean;
+  showPayment: boolean;
+  onAddToCart: (product: Product) => void;
+  onOpenComboModal: (combo: Combo) => void;
+  getProductStock: (product: Product) => number;
+  getDisplayPrice: (product: Product) => number;
+  productsWithRemovableIngredients: Set<string>;
+  productStocksReady: boolean;
+  comboStockStatus: Record<string, boolean>;
+  comboStockCounts: Record<string, number>;
+  comboDisplayPrices: Record<string, number>;
+}) {
+  const comboMatchesBurgerType = (
+    combo: Combo,
+    burgerType: 'simple' | 'double' | 'triple'
+  ): boolean => {
+    for (const slot of combo.slots) {
+      for (const productId of slot.product_ids) {
+        const product = productsById.get(productId);
+        if (product && product.category === 'hamburguesas') {
+          if (getBurgerType(product.name) === burgerType) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  return (
+    <div className='p-6 pt-0'>
+      <SortableContext
+        items={categories.map((cat) => `category-${cat}`)}
+        disabled={isLayoutLocked}
+      >
+        {categories
+          .filter(
+            (cat) => selectedCategory === null || cat === selectedCategory
+          )
+          .map((category) => {
+            if (category === 'combos') {
+              let filteredCombos = sortedCombos;
+              if (selectedBurgerType !== null) {
+                filteredCombos = sortedCombos.filter((combo) =>
+                  comboMatchesBurgerType(combo, selectedBurgerType)
+                );
+              }
+              const comboIds = filteredCombos.map((c) => `combo-${c.id}`);
+              return (
+                <SortableCategory
+                  key='combos'
+                  category='combos'
+                  isLocked={isLayoutLocked}
+                >
+                  <SortableContext
+                    items={comboIds}
+                    strategy={rectSortingStrategy}
+                    disabled={isLayoutLocked}
+                  >
+                    <div
+                      className={`grid gap-4 ${
+                        showPayment
+                          ? 'grid-cols-1 sm:grid-cols-2'
+                          : 'grid-cols-2 md:grid-cols-3 lg:grid-cols-3'
+                      }`}
+                    >
+                      {filteredCombos.map((combo) => (
+                        <SortableComboItem
+                          key={combo.id}
+                          combo={combo}
+                          isLocked={isLayoutLocked}
+                          onOpenComboModal={onOpenComboModal}
+                          isOutOfStock={comboStockStatus[combo.id] === false}
+                          stockCount={comboStockCounts[combo.id] || 0}
+                          displayPrice={
+                            comboDisplayPrices[combo.id] ??
+                            combo.fixed_price ??
+                            0
+                          }
+                        />
+                      ))}
+                    </div>
+                  </SortableContext>
+                </SortableCategory>
+              );
+            }
+
+            const categoryProducts = (
+              productsByCategory.get(category) || []
+            ).filter((p) => {
+              if (
+                category === 'hamburguesas' &&
+                selectedBurgerType !== null
+              ) {
+                if (getBurgerType(p.name) !== selectedBurgerType) return false;
+              }
+              return true;
+            });
+            const categoryProductIds = categoryProducts.map((p) => p.id);
+
+            return (
+              <SortableCategory
+                key={category}
+                category={category}
+                isLocked={isLayoutLocked}
+              >
+                <SortableContext
+                  items={categoryProductIds}
+                  strategy={rectSortingStrategy}
+                  disabled={isLayoutLocked}
+                >
+                  <div
+                    className={`grid gap-4 ${
+                      showPayment
+                        ? 'grid-cols-1 sm:grid-cols-2'
+                        : 'grid-cols-2 md:grid-cols-3 lg:grid-cols-3'
+                    }`}
+                  >
+                    {categoryProducts.map((product) => (
+                      <SortableProductItem
+                        key={product.id}
+                        product={product}
+                        isLocked={isLayoutLocked}
+                        onAddToCart={onAddToCart}
+                        onLongPress={onAddToCart}
+                        stockCount={getProductStock(product)}
+                        displayPrice={getDisplayPrice(product)}
+                        hasRemovableIngredients={productsWithRemovableIngredients.has(
+                          product.id
+                        )}
+                        isOutOfStock={
+                          product.uses_materia_prima && !productStocksReady
+                            ? false
+                            : getProductStock(product) <= 0
+                        }
+                      />
+                    ))}
+                  </div>
+                </SortableContext>
+              </SortableCategory>
+            );
+          })}
+      </SortableContext>
+    </div>
+  );
+});
+
+const PosCatalogDnd = memo(function PosCatalogDnd({
+  sensors,
+  onDragStart,
+  onDragEnd,
+  activeProduct,
+  activeCombo,
+  activeCategory,
+  getProductStock,
+  getDisplayPrice,
+  comboDisplayPrices,
+  ...gridProps
+}: {
+  sensors: React.ComponentProps<typeof DndContext>['sensors'];
+  onDragStart: (event: DragStartEvent) => void;
+  onDragEnd: (event: DragEndEvent) => void;
+  activeProduct: Product | null;
+  activeCombo: Combo | null;
+  activeCategory: string | null;
+  getProductStock: (product: Product) => number;
+  getDisplayPrice: (product: Product) => number;
+  comboDisplayPrices: Record<string, number>;
+} & React.ComponentProps<typeof PosCatalogGrid>) {
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      onDragStart={onDragStart}
+      onDragEnd={onDragEnd}
+    >
+      <PosCatalogGrid
+        {...gridProps}
+        getProductStock={getProductStock}
+        getDisplayPrice={getDisplayPrice}
+        comboDisplayPrices={comboDisplayPrices}
+      />
+      <DragOverlay>
+        {activeProduct ? (
+          <div className='opacity-80 rotate-3 scale-105 shadow-2xl'>
+            <button
+              className='w-full p-6 rounded-lg'
+              style={{
+                backgroundColor: 'var(--color-primary)',
+                color: 'var(--color-on-primary)',
+              }}
+            >
+              <div className='text-lg font-bold mb-2'>{activeProduct.name}</div>
+              <div className='text-2xl font-bold mb-1'>
+                {formatPrice(getDisplayPrice(activeProduct))}
+              </div>
+              <div className='text-sm opacity-90'>
+                Stock: {formatNumber(getProductStock(activeProduct))}
+              </div>
+            </button>
+          </div>
+        ) : activeCombo ? (
+          <div className='opacity-80 rotate-3 scale-105 shadow-2xl'>
+            <button
+              className='w-full p-6 rounded-lg'
+              style={{
+                backgroundColor: 'var(--color-accent)',
+                color: 'var(--color-on-accent)',
+              }}
+            >
+              <div className='text-lg font-bold mb-2'>{activeCombo.name}</div>
+              <div className='text-2xl font-bold mb-1'>
+                {formatPrice(
+                  comboDisplayPrices[activeCombo.id] ??
+                    activeCombo.fixed_price ??
+                    0
+                )}
+              </div>
+              <div className='text-sm opacity-90'>COMBO</div>
+            </button>
+          </div>
+        ) : activeCategory ? (
+          <div
+            className='opacity-80 scale-105 shadow-2xl backdrop-blur-sm rounded-lg px-4 py-2'
+            style={{ backgroundColor: 'var(--color-background-secondary)' }}
+          >
+            <h2
+              className='text-xl font-semibold capitalize'
+              style={{ color: 'var(--color-text)' }}
+            >
+              {activeCategory}
+            </h2>
+          </div>
+        ) : null}
+      </DragOverlay>
+    </DndContext>
+  );
+});
 
 export function POSView({ visible = true }: { visible?: boolean }) {
   const {
     products,
     loading,
     refresh: refreshProducts,
+    applyLocalDeductions: applyLocalProductDeductions,
   } = useProducts();
-  const { calculateOptimalChange, refresh: refreshCashDrawer } = useCashDrawer();
+  const {
+    bills: cashBills,
+    refresh: refreshCashDrawer,
+  } = useCashDrawer();
   const {
     refresh: refreshMateriaPrima,
+    applyLocalDeductions: applyLocalMateriaDeductions,
     refreshCache: refreshMateriaPrimaCache,
     getProductMateriaPrimaCached,
     materiaPrima,
@@ -449,8 +802,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   } = useMateriaPrima();
   const {
     combos,
-    getDefaultSelections,
-    getSlotProducts,
     updateCombosOrder,
     refresh: refreshCombos,
   } = useCombo();
@@ -462,10 +813,8 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     'cash' | 'online' | 'card' | 'on_delivery' | 'unpaid'
   >('cash');
   const [cashReceived, setCashReceived] = useState(0);
-  const [changeBreakdown, setChangeBreakdown] = useState<
-    ChangeBreakdown[] | null
-  >(null);
   const [processing, setProcessing] = useState(false);
+  const checkoutBusyRef = useRef(false);
   const [billHistory, setBillHistory] = useState<number[]>([]);
   const [productStocks, setProductStocks] = useState<Record<string, number>>(
     {}
@@ -473,7 +822,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   const [productStocksReady, setProductStocksReady] = useState(false);
   const checkoutAttemptRef = useRef<string | null>(null);
   const kdsRetryRef = useRef<null | (() => Promise<void>)>(null);
-  const retryUnsyncedKdsSalesRef = useRef<() => Promise<void>>(async () => {});
   const catalogRefreshRef = useRef({
     refreshProducts,
     refreshMateriaPrima,
@@ -484,6 +832,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     loadNextSaleNumber: async () => {},
   });
   const [kdsSendFailed, setKdsSendFailed] = useState(false);
+  const [kdsUncertainSales, setKdsUncertainSales] = useState<Sale[]>([]);
   const [productMinPrices, setProductMinPrices] = useState<
     Record<string, number>
   >({});
@@ -508,6 +857,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   const kdsPollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const kdsWsRef = useRef<WebSocket | null>(null);
   const kdsWsReconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const kdsWsReconnectAttemptRef = useRef(0);
   const finishedOrdersRef = useRef<Set<string>>(new Set());
   const showKdsPanelRef = useRef(false);
   showKdsPanelRef.current = showKdsPanel;
@@ -567,7 +917,15 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   }, []);
 
   // Customer info for order
-  const [customerName, setCustomerName] = useState<string>('');
+  const customerNameRef = useRef('');
+  const [customerNameReset, setCustomerNameReset] = useState(0);
+  const resetCustomerName = useCallback(() => {
+    customerNameRef.current = '';
+    setCustomerNameReset((value) => value + 1);
+  }, []);
+  const onCustomerNameDraft = useCallback((value: string) => {
+    customerNameRef.current = value;
+  }, []);
   const [orderType, setOrderType] = useState<'pickup' | 'delivery'>('pickup');
   const [deliveryAddress, setDeliveryAddress] = useState('');
 
@@ -628,21 +986,9 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     useState<Record<string, string[]>>({});
 
   const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: {
-        distance: 8,
-      },
-    }),
-    useSensor(TouchSensor, {
-      // Small delay so tap still works as tap
-      activationConstraint: {
-        delay: 150,
-        tolerance: 5,
-      },
-    }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    })
+    useSensor(PointerSensor, POINTER_SENSOR_OPTIONS),
+    useSensor(TouchSensor, TOUCH_SENSOR_OPTIONS),
+    useSensor(KeyboardSensor, KEYBOARD_SENSOR_OPTIONS)
   );
 
   const loadSettings = useCallback(async () => {
@@ -674,6 +1020,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
 
   const readEventModeForSale = async (): Promise<boolean> => {
     await db.init();
+    assertImportUnlocked(db.databaseName);
     const settings = await db.get<AppSettings>('app_settings', 'default');
     return settings?.event_mode === true;
   };
@@ -761,22 +1108,28 @@ export function POSView({ visible = true }: { visible?: boolean }) {
   }, [products, productMPCache, getProductMateriaPrimaCached]);
 
   // Get display price including minimum variable ingredient costs
-  const getDisplayPrice = (product: Product) => {
-    if (product.uses_materia_prima && productMinPrices[product.id]) {
-      return productMinPrices[product.id];
-    }
-    return product.price;
-  };
+  const getDisplayPrice = useCallback(
+    (product: Product) => {
+      if (product.uses_materia_prima && productMinPrices[product.id]) {
+        return productMinPrices[product.id];
+      }
+      return product.price;
+    },
+    [productMinPrices]
+  );
 
-  const getProductStock = (product: Product) => {
-    if (product.uses_materia_prima) {
-      if (!productStocksReady) return Number.POSITIVE_INFINITY;
-      return productStocks[product.id] || 0;
-    }
-    return product.stock;
-  };
+  const getProductStock = useCallback(
+    (product: Product) => {
+      if (product.uses_materia_prima) {
+        if (!productStocksReady) return Number.POSITIVE_INFINITY;
+        return productStocks[product.id] || 0;
+      }
+      return product.stock;
+    },
+    [productStocks, productStocksReady]
+  );
 
-  const defaultVariableIngredients = (
+  const defaultVariableIngredients = useCallback((
     productId: string
   ): VariableIngredientSelection[] => {
     return getProductMateriaPrimaCached(productId)
@@ -790,51 +1143,45 @@ export function POSView({ visible = true }: { visible?: boolean }) {
           unit_price: link.price_per_unit ?? 0,
         };
       });
-  };
+  }, [getProductMateriaPrimaCached, materiaPrima]);
 
-  const getBurgerType = (productName: string): 'simple' | 'double' | 'triple' => {
-    const lower = productName.toLowerCase();
-    if (lower.includes('triple')) return 'triple';
-    if (lower.includes('simple')) return 'simple';
-    return 'double'; // default when neither "simple" nor "triple" is in the name
-  };
-
-  const comboMatchesBurgerType = (combo: Combo, burgerType: 'simple' | 'double' | 'triple'): boolean => {
-    // Check if any product in any slot matches the burger type
-    for (const slot of combo.slots) {
-      for (const productId of slot.product_ids) {
-        const product = products.find((p) => p.id === productId);
-        if (product && product.category === 'hamburguesas') {
-          if (getBurgerType(product.name) === burgerType) {
-            return true;
-          }
-        }
-      }
+  const productsById = useMemo(
+    () => new Map(products.map((product) => [product.id, product])),
+    [products]
+  );
+  const activeProducts = useMemo(
+    () => sortedProducts.filter((p) => p.active),
+    [sortedProducts]
+  );
+  const productsByCategory = useMemo(() => {
+    const map = new Map<string, Product[]>();
+    for (const product of activeProducts) {
+      const list = map.get(product.category) || [];
+      list.push(product);
+      map.set(product.category, list);
     }
-    return false;
-  };
+    return map;
+  }, [activeProducts]);
+  const handleProductCardAction = useCallback((product: Product) => {
+    handleProductLongPressRef.current(product);
+  }, []);
+  const handleProductLongPressRef = useRef<(product: Product) => void>(() => {});
 
-  const activeProducts = sortedProducts.filter((p) => p.active);
-
-  const productCategories = Array.from(
-    new Set(activeProducts.map((p) => p.category))
-  ).filter((cat) => !hiddenCategories.includes(cat));
-
-  // Include "combos" as a category if there are active combos and combos are not hidden
-  const allCategories =
-    activeCombos.length > 0 && !hideCombos
-      ? [...productCategories, 'combos']
-      : productCategories;
-
-  const categories =
-    categoryOrder.length > 0
+  const categories = useMemo(() => {
+    const productCategories = Array.from(
+      new Set(activeProducts.map((p) => p.category))
+    ).filter((cat) => !hiddenCategories.includes(cat));
+    const allCategories =
+      activeCombos.length > 0 && !hideCombos
+        ? [...productCategories, 'combos']
+        : productCategories;
+    return categoryOrder.length > 0
       ? [
-          // ordered categories that exist
           ...categoryOrder.filter((cat) => allCategories.includes(cat)),
-          // plus any new categories not yet in order
           ...allCategories.filter((cat) => !categoryOrder.includes(cat)),
         ]
       : allCategories;
+  }, [activeProducts, hiddenCategories, activeCombos, hideCombos, categoryOrder]);
 
   const addToCart = async (
     product: Product,
@@ -955,6 +1302,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     setCustomizingProduct(product);
     setShowIngredientModal(true);
   };
+  handleProductLongPressRef.current = handleProductLongPress;
 
   // Toggle ingredient removal in modal
   const toggleIngredient = (ingredientId: string) => {
@@ -1021,36 +1369,45 @@ export function POSView({ visible = true }: { visible?: boolean }) {
 
   // ===== COMBO FUNCTIONS =====
 
-  const priceFromComboSelections = (
+  const priceFromComboSelections = useCallback((
     combo: Combo,
     selections: ComboSelection[]
   ) =>
     resolveComboPrice(
       combo,
       pricePartsFromComboSelections(selections, products)
-    );
+    ), [products]);
 
   // Open combo customization modal
-  const openComboModal = async (combo: Combo) => {
+  const openComboModal = useCallback((combo: Combo) => {
     setCustomizingCombo(combo);
 
-    // Load slot products
     const slotProducts: Record<string, Product[]> = {};
     for (const slot of combo.slots) {
-      slotProducts[slot.id] = await getSlotProducts(slot);
+      slotProducts[slot.id] = slot.product_ids
+        .map((productId) => productsById.get(productId))
+        .filter((product): product is Product => Boolean(product && product.active));
     }
     setComboSlotProducts(slotProducts);
 
-    // Get default selections
-    const defaults = (await getDefaultSelections(combo)).map((selection) => ({
-      ...selection,
-      variableIngredients: defaultVariableIngredients(selection.productId),
-    }));
+    const defaults = combo.slots.flatMap((slot) => {
+      const product = productsById.get(slot.default_product_id);
+      if (!product) return [];
+      return Array.from({ length: slot.quantity }, () => ({
+        slotId: slot.id,
+        slotName: slot.name,
+        productId: product.id,
+        productName: product.name,
+        productPrice: product.price,
+        removedIngredients: [] as string[],
+        variableIngredients: defaultVariableIngredients(product.id),
+      }));
+    });
     setComboSelections(defaults);
     setComboPrice(priceFromComboSelections(combo, defaults));
 
     setShowComboModal(true);
-  };
+  }, [productsById, defaultVariableIngredients, priceFromComboSelections]);
 
   // Update combo selection for a slot
   const updateComboSelection = (
@@ -1247,7 +1604,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       if (newCart.length === 0) {
         setShowPayment(false);
         setCashReceived(0);
-        setChangeBreakdown(null);
         setBillHistory([]);
         setPaymentMethod('cash');
       }
@@ -1325,178 +1681,68 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     );
   };
 
-  const subtotal = cart.reduce(
-    (sum, item) => sum + item.price * item.quantity,
-    0
-  );
+  const subtotalMinor = cartSubtotalMinor(cart);
+  const subtotal = minorToPesosNumber(subtotalMinor);
 
   // Calculate delivery charge
   const isDeliveryFree =
-    freeDeliveryThreshold > 0 && subtotal >= freeDeliveryThreshold;
+    freeDeliveryThreshold > 0 &&
+    subtotalMinor >= amountToMinor(freeDeliveryThreshold);
   const currentDeliveryCharge =
     orderType === 'delivery' && !isDeliveryFree ? deliveryChargeAmount : 0;
-  const total = subtotal + currentDeliveryCharge;
+  const total = cartTotalPesos(cart, currentDeliveryCharge);
+  const totalMinor = withDeliveryMinor(subtotalMinor, currentDeliveryCharge);
 
-  const change = cashReceived - total;
+  const changeMinor = amountToMinor(cashReceived) - totalMinor;
+  const change = minorToPesosNumber(changeMinor);
+
+  const changeBreakdown = useMemo(() => {
+    if (!showPayment || paymentMethod !== 'cash') return null;
+    if (changeMinor < 0) return null;
+    if (changeMinor === 0) return [];
+    return findOptimalChange(change, cashBills);
+  }, [showPayment, paymentMethod, changeMinor, change, cashBills]);
 
   const addCash = (amount: number) => {
-    setCashReceived((prev) => {
-      const newTotal = prev + amount;
-      const newChange = newTotal - total;
-
-      setBillHistory((prevHistory) => [...prevHistory, amount]);
-
-      if (newTotal >= total) {
-        const breakdown = calculateOptimalChange(newChange);
-        setChangeBreakdown(breakdown);
-      } else {
-        setChangeBreakdown(null);
-      }
-
-      return newTotal;
-    });
+    setCashReceived((prev) => prev + amount);
+    setBillHistory((prevHistory) => [...prevHistory, amount]);
   };
 
   const undoLastBill = () => {
     setBillHistory((prevHistory) => {
       if (prevHistory.length === 0) return prevHistory;
-
       const lastBill = prevHistory[prevHistory.length - 1];
-
-      setCashReceived((prevCash) => {
-        const newTotal = Math.max(0, prevCash - lastBill);
-        const newChange = newTotal - total;
-
-        if (newTotal >= total) {
-          const breakdown = calculateOptimalChange(newChange);
-          setChangeBreakdown(breakdown);
-        } else {
-          setChangeBreakdown(null);
-        }
-
-        return newTotal;
-      });
-
+      setCashReceived((prevCash) => Math.max(0, prevCash - lastBill));
       return prevHistory.slice(0, -1);
     });
   };
 
   const resetCash = () => {
     setCashReceived(0);
-    setChangeBreakdown(null);
     setBillHistory([]);
   };
 
   const sendToKDS = async (sale: Sale): Promise<boolean> => {
+    if (kdsMode === 'off') return true;
     try {
-      await db.init();
-      const persisted = await readPersistedSaleForKds(sale.id);
-      if (!persisted) return false;
-      const currentSale = persisted.sale;
-      const settings = await db.get<AppSettings>('app_settings', 'default');
-      const mode = resolveKdsMode(settings);
-      const storedOrderId = persistedKdsOrderId(currentSale);
-
-      if (mode === 'off') return true;
-
-      if (mode === 'server' && saleBlocksRepeatKdsPost(currentSale)) {
-        return false;
-      }
-
-      await markSaleKdsSync(currentSale.id, 'pending', storedOrderId);
-
-      const orderData = await buildCurrentSaleKdsPayload(currentSale.id);
-      if (!orderData) return false;
-
-      if (mode === 'local') {
-        const localOrder: KDSOrder = {
-          id: storedOrderId || crypto.randomUUID(),
-          ...orderData,
-          status: 'pending',
-        } as KDSOrder;
-        await db.put('kds_orders', localOrder);
-        await markSaleKdsSync(currentSale.id, 'synced', localOrder.id);
+      const { sendSaleThroughQueue } = await import('../lib/kdsQueue');
+      const result = await sendSaleThroughQueue(sale.id, fetch, { automatic: true });
+      if (result.ok) {
         await fetchKdsOrders();
         return true;
       }
-
-      if (!settings?.kds_url) {
-        await markSaleKdsSync(currentSale.id, 'failed');
-        return false;
+      if (result.uncertain) {
+        setKdsSendFailed(true);
+        void import('../lib/kdsQueue').then(async ({ listUncertainKdsSales }) => {
+          setKdsUncertainSales(await listUncertainKdsSales());
+        });
       }
-      if (storedOrderId) {
-        const response = await fetch(
-          `${settings.kds_url}/api/orders/${storedOrderId}`,
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(orderData),
-          }
-        );
-        if (!response.ok) {
-          await markSaleKdsSync(currentSale.id, 'failed', storedOrderId);
-          return false;
-        }
-        await markSaleKdsSync(currentSale.id, 'synced', storedOrderId);
-        await fetchKdsOrders();
-        return true;
-      }
-
-      const response = await fetch(`${settings.kds_url}/api/orders`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(orderData),
-      });
-      if (!response.ok) {
-        await markSaleKdsSync(currentSale.id, 'failed');
-        return false;
-      }
-      let orderId: string | undefined;
-      try {
-        const payload = await response.json();
-        orderId =
-          usableKdsOrderId(payload?.order?.id) || usableKdsOrderId(payload?.id);
-      } catch {
-        orderId = undefined;
-      }
-      if (!orderId) {
-        await markSaleKdsPostWithoutId(currentSale.id);
-        return false;
-      }
-      await markSaleKdsSync(currentSale.id, 'synced', orderId);
-      await fetchKdsOrders();
-      return true;
+      return false;
     } catch (error) {
       console.error('Error sending order to KDS:', error);
-      await markSaleKdsSync(sale.id, 'failed');
       return false;
     }
   };
-
-  const retryUnsyncedKdsSales = async () => {
-    try {
-      const pendingSales = await listPendingKdsSales();
-      if (pendingSales.length === 0) return;
-      let anyFailed = false;
-      for (const sale of pendingSales) {
-        const sent = await sendToKDS(sale);
-        if (!sent) anyFailed = true;
-      }
-      if (anyFailed) {
-        setKdsSendFailed(true);
-        kdsRetryRef.current = async () => {
-          await retryUnsyncedKdsSales();
-        };
-        toast.error('Hay pedidos que no llegaron a cocina');
-      } else {
-        setKdsSendFailed(false);
-        kdsRetryRef.current = null;
-      }
-    } catch (error) {
-      console.error('Error retrying KDS sync:', error);
-    }
-  };
-  retryUnsyncedKdsSalesRef.current = retryUnsyncedKdsSales;
 
   const pruneCompletedLocalKdsOrders = async () => {
     try {
@@ -1513,6 +1759,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         ).getTime();
         if (finishedAt < cutoff) {
           await db.delete('kds_orders', order.id);
+          notifyLocalKdsChange();
         }
       }
     } catch (error) {
@@ -1533,7 +1780,11 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     });
   };
 
+  const kdsFetchInFlight = useRef(false);
   const fetchKdsOrders = useCallback(async () => {
+    if (kdsFetchInFlight.current) return;
+    kdsFetchInFlight.current = true;
+    try {
     // Read settings directly from IndexedDB to ensure we have the latest
     await db.init();
     const settings = await db.get<AppSettings>('app_settings', 'default');
@@ -1621,6 +1872,9 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         toast.error(`Error de conexión con KDS: ${errorMessage}`);
       }
     }
+    } finally {
+      kdsFetchInFlight.current = false;
+    }
   }, []);
 
   // WebSocket connection for real-time KDS updates (server mode only)
@@ -1652,8 +1906,10 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       const ws = new WebSocket(wsUrl);
 
       ws.onopen = () => {
+        kdsWsReconnectAttemptRef.current = 0;
         setKdsConnectionStatus('connected');
         void syncThemeToKDS();
+        void fetchKdsOrders();
       };
 
       ws.onmessage = (event) => {
@@ -1728,11 +1984,14 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         if (kdsWsRef.current !== ws) return;
         kdsWsRef.current = null;
         setKdsConnectionStatus('disconnected');
-        // Attempt to reconnect after 3 seconds while the POS is still watching orders
+        // Progressive reconnect while the POS is still watching orders.
+        // The 10 s poll keeps alerts alive while the socket is down.
         if (kdsWatchingRef.current) {
+          const delay = kdsReconnectDelayMs(kdsWsReconnectAttemptRef.current);
+          kdsWsReconnectAttemptRef.current += 1;
           kdsWsReconnectRef.current = setTimeout(() => {
             connectKdsWebSocket();
-          }, 3000);
+          }, delay);
         }
       };
 
@@ -1745,7 +2004,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     } catch (error) {
       console.error('Error creating KDS WebSocket:', error);
     }
-  }, [syncThemeToKDS]);
+  }, [syncThemeToKDS, fetchKdsOrders]);
 
   const updateKdsOrderStatus = async (
     orderId: string,
@@ -1806,6 +2065,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
             status,
             finished_at: status === 'completed' ? new Date().toISOString() : undefined,
           });
+          notifyLocalKdsChange();
         }
         await handleStatusUpdateSuccess();
       } catch (error) {
@@ -1864,6 +2124,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         const existing = await db.get<KDSOrder>('kds_orders', orderId);
         if (existing) {
           await db.put('kds_orders', { ...existing, items: newItems });
+          notifyLocalKdsChange();
         }
       } catch (error) {
         setKdsOrders((prev) => prev.map((o) => (o.id === orderId ? order : o)));
@@ -1914,6 +2175,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         const existing = await db.get<KDSOrder>('kds_orders', orderId);
         if (existing) {
           await db.put('kds_orders', { ...existing, delivery_address: newAddress });
+          notifyLocalKdsChange();
         }
         toast.success('Dirección actualizada');
         setKdsEditingAddress(null);
@@ -2286,11 +2548,10 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     setEditingOrderId(null);
     setCart([]);
     setScheduledTime('');
-    setCustomerName('');
+    resetCustomerName();
     setOrderType('pickup');
     setDeliveryAddress('');
     setCashReceived(0);
-    setChangeBreakdown(null);
     setBillHistory([]);
     setPaymentMethod('cash');
     setShowPayment(false);
@@ -2309,6 +2570,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       }
     }
 
+    checkoutBusyRef.current = true;
     setProcessing(true);
     try {
       let skipMateriaPrimaDeduction = false;
@@ -2316,7 +2578,11 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         skipMateriaPrimaDeduction = await readEventModeForSale();
       } catch (error) {
         console.error('Error reading event mode:', error);
-        toast.error('No se pudo leer el Modo Evento. Reintentá la venta.');
+        toast.error(
+          error instanceof Error && error.message === 'Hay una importación en curso'
+            ? error.message
+            : 'No se pudo leer el Modo Evento. Reintentá la venta.'
+        );
         return;
       }
 
@@ -2382,15 +2648,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         }
       }
 
-      let billsChangeData: Record<number, number> | undefined;
-
-      if (paymentMethod === 'cash' && changeBreakdown) {
-        billsChangeData = {};
-        changeBreakdown.forEach((b) => {
-          billsChangeData![b.bill_value] = b.quantity;
-        });
-      }
-
       // Convert scheduled time to ISO format if set
       let scheduledTimeISO: string | undefined;
       if (scheduledTime) {
@@ -2419,12 +2676,11 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         items: checkoutItems,
         paymentMethod,
         cashReceived: paymentMethod === 'cash' ? cashReceived : undefined,
-        billsChange: billsChangeData,
         billHistory: paymentMethod === 'cash' ? billHistory : undefined,
         changeBreakdown:
           paymentMethod === 'cash' ? changeBreakdown || undefined : undefined,
         scheduledTime: scheduledTimeISO,
-        customerName: customerName || undefined,
+        customerName: customerNameRef.current || undefined,
         orderType,
         deliveryAddress:
           orderType === 'delivery' ? deliveryAddress || undefined : undefined,
@@ -2434,76 +2690,74 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       });
       checkoutAttemptRef.current = null;
 
-      const sentToKds = await sendToKDS(saleData);
-      if (!sentToKds) {
-        const failedSale = await db.get<Sale>('sales', saleData.id);
-        const missingId = !!failedSale && saleBlocksRepeatKdsPost(failedSale);
-        setKdsSendFailed(true);
-        kdsRetryRef.current = async () => {
-          const retried = await sendToKDS(saleData);
-          if (retried) {
-            setKdsSendFailed(false);
-            kdsRetryRef.current = null;
-            toast.success('El pedido llegó a cocina');
-          } else {
-            const latest = await db.get<Sale>('sales', saleData.id);
-            toast.error(
-              latest && saleBlocksRepeatKdsPost(latest)
-                ? KDS_POST_WITHOUT_ID_MESSAGE
-                : 'El pedido no llegó a cocina'
-            );
-          }
-        };
-        toast.error(
-          missingId
-            ? KDS_POST_WITHOUT_ID_MESSAGE
-            : 'La venta se guardó, pero el pedido no llegó a cocina'
-        );
-      } else {
-        setKdsSendFailed(false);
-      }
-
-      await refreshProducts();
-      await refreshMateriaPrima();
-      if (paymentMethod === 'cash') {
-        await refreshCashDrawer();
-      }
-      // No need to call loadStocks here: it will run after products change via the effect.
-
-      // If editing, mark the old KDS order as completed
-      if (editingOrderId) {
-        await updateKdsOrderStatus(editingOrderId, 'completed');
-        setEditingOrderId(null);
-      }
-
       setCart([]);
       setCashReceived(0);
-      setChangeBreakdown(null);
       setShowPayment(false);
       setPaymentMethod('cash');
       setBillHistory([]);
       setScheduledTime('');
-      setCustomerName('');
+      resetCustomerName();
       setOrderType('pickup');
       setDeliveryAddress('');
       setNextSaleNumber((prev) => (prev !== null ? prev + 1 : prev));
+      toast.success(
+        editingOrderId ? '¡Pedido actualizado!' : '¡Venta completada!'
+      );
 
-      if (sentToKds) {
-        toast.success(
-          editingOrderId ? '¡Pedido actualizado!' : '¡Venta completada!'
-        );
+      if (saleData.stock_deductions) {
+        applyLocalProductDeductions(saleData.stock_deductions);
+        applyLocalMateriaDeductions(saleData.stock_deductions);
+      }
+
+      void sendToKDS(saleData).then((sentToKds) => {
+        if (!sentToKds) {
+          setKdsSendFailed(true);
+          kdsRetryRef.current = async () => {
+            const retried = await sendToKDS(saleData);
+            if (retried) {
+              setKdsSendFailed(false);
+              kdsRetryRef.current = null;
+              toast.success('El pedido llegó a cocina');
+            } else {
+              toast.error('El pedido no llegó a cocina');
+            }
+          };
+          toast.error('La venta se guardó. El pedido a cocina sigue en cola.');
+        } else {
+          setKdsSendFailed(false);
+        }
+      });
+
+      if (!saleData.stock_deductions) {
+        await refreshProducts();
+        await refreshMateriaPrima();
+      }
+      if (paymentMethod === 'cash') {
+        await refreshCashDrawer();
+      }
+
+      if (editingOrderId) {
+        await updateKdsOrderStatus(editingOrderId, 'completed');
+        setEditingOrderId(null);
       }
     } catch (error) {
       console.error('Error completing sale:', error);
-      toast.error('Error al completar la venta');
+      toast.error(
+        error instanceof Error && error.message === 'Hay una importación en curso'
+          ? error.message
+          : 'Error al completar la venta'
+      );
     } finally {
+      checkoutBusyRef.current = false;
       setProcessing(false);
+      refreshCatalogIfChanged();
     }
   };
 
   // Send order without payment
   const sendUnpaid = async () => {
     if (cart.length === 0) return;
+    checkoutBusyRef.current = true;
 
     setProcessing(true);
     try {
@@ -2512,7 +2766,11 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         skipMateriaPrimaDeduction = await readEventModeForSale();
       } catch (error) {
         console.error('Error reading event mode:', error);
-        toast.error('No se pudo leer el Modo Evento. Reintentá el envío.');
+        toast.error(
+          error instanceof Error && error.message === 'Hay una importación en curso'
+            ? error.message
+            : 'No se pudo leer el Modo Evento. Reintentá el envío.'
+        );
         return;
       }
 
@@ -2602,7 +2860,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         items: checkoutItems,
         paymentMethod: 'unpaid',
         scheduledTime: scheduledTimeISO,
-        customerName: customerName || undefined,
+        customerName: customerNameRef.current || undefined,
         orderType,
         deliveryAddress:
           orderType === 'delivery' ? deliveryAddress || undefined : undefined,
@@ -2612,65 +2870,52 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       });
       checkoutAttemptRef.current = null;
 
-      const sentToKds = await sendToKDS(saleData);
-      if (!sentToKds) {
-        const failedSale = await db.get<Sale>('sales', saleData.id);
-        const missingId = !!failedSale && saleBlocksRepeatKdsPost(failedSale);
-        setKdsSendFailed(true);
-        kdsRetryRef.current = async () => {
-          const retried = await sendToKDS(saleData);
-          if (retried) {
-            setKdsSendFailed(false);
-            kdsRetryRef.current = null;
-            toast.success('El pedido llegó a cocina');
-          } else {
-            const latest = await db.get<Sale>('sales', saleData.id);
-            toast.error(
-              latest && saleBlocksRepeatKdsPost(latest)
-                ? KDS_POST_WITHOUT_ID_MESSAGE
-                : 'El pedido no llegó a cocina'
-            );
-          }
-        };
-        toast.error(
-          missingId
-            ? KDS_POST_WITHOUT_ID_MESSAGE
-            : 'El pedido se guardó, pero no llegó a cocina'
-        );
-      } else {
-        setKdsSendFailed(false);
-      }
-
-      // Reset state
       setCart([]);
       setCashReceived(0);
-      setChangeBreakdown(null);
       setShowPayment(false);
       setPaymentMethod('cash');
       setBillHistory([]);
       setScheduledTime('');
-      setCustomerName('');
+      resetCustomerName();
       setOrderType('pickup');
       setDeliveryAddress('');
       setNextSaleNumber((prev) => (prev !== null ? prev + 1 : prev));
+      toast.success('¡Pedido enviado sin pago!');
 
-      await refreshProducts();
-      await refreshMateriaPrima();
+      if (saleData.stock_deductions) {
+        applyLocalProductDeductions(saleData.stock_deductions);
+        applyLocalMateriaDeductions(saleData.stock_deductions);
+      }
 
-      if (sentToKds) {
-        toast.success('¡Pedido enviado sin pago!');
+      void sendToKDS(saleData).then((sentToKds) => {
+        if (!sentToKds) {
+          setKdsSendFailed(true);
+          toast.error('El pedido se guardó. El envío a cocina sigue en cola.');
+        } else {
+          setKdsSendFailed(false);
+        }
+      });
+
+      if (!saleData.stock_deductions) {
+        await refreshProducts();
+        await refreshMateriaPrima();
       }
     } catch (error) {
       console.error('Error sending unpaid order:', error);
-      toast.error('Error al enviar el pedido');
+      toast.error(
+        error instanceof Error && error.message === 'Hay una importación en curso'
+          ? error.message
+          : 'Error al enviar el pedido'
+      );
     } finally {
+      checkoutBusyRef.current = false;
       setProcessing(false);
+      refreshCatalogIfChanged();
     }
   };
 
   const cancelPayment = () => {
     setCashReceived(0);
-    setChangeBreakdown(null);
     setShowPayment(false);
     setPaymentMethod('cash');
     setBillHistory([]);
@@ -2681,23 +2926,15 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     if (!kdsMarkingPaid) return 0;
     const sale = kdsUnpaidSales[kdsMarkingPaid];
     if (!sale) return 0;
-    return kdsMarkCashReceived - sale.total_amount;
+    return minorToPesosNumber(
+      amountToMinor(kdsMarkCashReceived) - amountToMinor(sale.total_amount)
+    );
   }, [kdsMarkingPaid, kdsMarkCashReceived, kdsUnpaidSales]);
 
   const kdsMarkChangeBreakdown = useMemo(() => {
-    if (kdsMarkChange <= 0) return null;
-    let remaining = kdsMarkChange;
-    const breakdown: { bill_value: number; quantity: number }[] = [];
-    for (const denom of BILLS.slice().reverse()) {
-      if (remaining >= denom) {
-        const count = Math.floor(remaining / denom);
-        breakdown.push({ bill_value: denom, quantity: count });
-        remaining = remaining % denom;
-      }
-    }
-    if (remaining > 0) return null;
-    return breakdown;
-  }, [kdsMarkChange]);
+    if (kdsMarkChange <= 0) return kdsMarkChange === 0 ? [] : null;
+    return findOptimalChange(kdsMarkChange, cashBills);
+  }, [kdsMarkChange, cashBills]);
 
   const addKdsMarkCash = (amount: number) => {
     setKdsMarkCashReceived((prev) => prev + amount);
@@ -2748,16 +2985,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     if (!sale) return;
 
     try {
-      const billsChange: Record<number, number> | undefined =
-        kdsMarkPaymentMethod === 'cash' && kdsMarkChangeBreakdown
-          ? Object.fromEntries(
-              kdsMarkChangeBreakdown.map((bill) => [
-                bill.bill_value,
-                bill.quantity,
-              ])
-            )
-          : undefined;
-
       await settleUnpaidSale({
         saleId: sale.id,
         paymentMethod: kdsMarkPaymentMethod,
@@ -2769,7 +2996,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
           kdsMarkPaymentMethod === 'cash'
             ? kdsMarkChangeBreakdown || undefined
             : undefined,
-        billsChange,
       });
       await refreshCashDrawer();
 
@@ -2832,9 +3058,9 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     return false;
   };
 
-  const handleDragStart = (event: DragStartEvent) => {
+  const handleDragStart = useCallback((event: DragStartEvent) => {
     setActiveId(event.active.id as string);
-  };
+  }, []);
 
   const saveProductOrder = useCallback(
     async (productsToSave?: Product[]) => {
@@ -2862,7 +3088,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     [sortedProducts, refreshProducts]
   );
 
-  const handleDragEnd = async (event: DragEndEvent) => {
+  const handleDragEnd = useCallback(async (event: DragEndEvent) => {
     const { active, over } = event;
     setActiveId(null);
 
@@ -2884,18 +3110,7 @@ export function POSView({ visible = true }: { visible?: boolean }) {
       setCategoryOrder(newCategoryOrder);
 
       try {
-        await db.init();
-        const settings = (await db.get<AppSettings>(
-          'app_settings',
-          'default'
-        )) || {
-          id: 'default',
-          pos_layout_locked: isLayoutLocked,
-          updated_at: new Date().toISOString(),
-        };
-        settings.category_order = newCategoryOrder;
-        settings.updated_at = new Date().toISOString();
-        await db.put('app_settings', settings);
+        await patchAppSettings({ category_order: newCategoryOrder });
       } catch (error) {
         console.error('Error saving category order:', error);
       }
@@ -2937,7 +3152,13 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         }
       }
     }
-  };
+  }, [
+    categories,
+    sortedProducts,
+    sortedCombos,
+    saveProductOrder,
+    updateCombosOrder,
+  ]);
 
   const activeProduct =
     activeId &&
@@ -3002,27 +3223,10 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         await saveProductOrder();
       }
 
-      const existingSettings = (await db.get<AppSettings>(
-        'app_settings',
-        'default'
-      )) || {
-        id: 'default',
-        pos_layout_locked: false,
-        category_order: [], // optional default
-        updated_at: new Date().toISOString(),
-      };
-
-      const updatedSettings: AppSettings = {
-        ...existingSettings,
+      await patchAppSettings({
         pos_layout_locked: newLockState,
-        category_order:
-          categoryOrder.length > 0
-            ? categoryOrder
-            : existingSettings.category_order,
-        updated_at: new Date().toISOString(),
-      };
-
-      await db.put('app_settings', updatedSettings);
+        ...(categoryOrder.length > 0 ? { category_order: categoryOrder } : {}),
+      });
       setIsLayoutLocked(newLockState);
     } catch (error) {
       console.error('Error toggling POS layout lock:', error);
@@ -3040,8 +3244,20 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     // we no longer use global events for lock/save
   }, [loadSettings, loadNextSaleNumber]);
 
-  useEffect(() => {
-    if (!visible) return;
+  const catalogEpochSeen = useRef(readCatalogEpoch());
+  const catalogStampSeen = useRef(readCatalogStamp());
+  const posVisitReady = useRef(false);
+  const refreshCatalogIfChanged = useCallback(() => {
+    const currentEpoch = readCatalogEpoch();
+    const currentStamp = readCatalogStamp();
+    if (
+      currentEpoch === catalogEpochSeen.current &&
+      currentStamp === catalogStampSeen.current
+    ) {
+      return;
+    }
+    catalogEpochSeen.current = currentEpoch;
+    catalogStampSeen.current = currentStamp;
     const refresh = catalogRefreshRef.current;
     void refresh.refreshProducts();
     void refresh.refreshMateriaPrima();
@@ -3050,7 +3266,41 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     void refresh.refreshCashDrawer();
     void refresh.loadSettings();
     void refresh.loadNextSaleNumber();
-  }, [visible]);
+  }, []);
+  useEffect(() => {
+    if (!visible) return;
+    if (!posVisitReady.current) {
+      posVisitReady.current = true;
+      catalogEpochSeen.current = readCatalogEpoch();
+      catalogStampSeen.current = readCatalogStamp();
+      return;
+    }
+    refreshCatalogIfChanged();
+    void loadSettings();
+  }, [visible, refreshCatalogIfChanged, loadSettings]);
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key && event.key !== CATALOG_STAMP_KEY) return;
+      refreshCatalogIfChanged();
+    };
+    const onStamp = () => {
+      if (checkoutBusyRef.current) return;
+      refreshCatalogIfChanged();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && !checkoutBusyRef.current) {
+        refreshCatalogIfChanged();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener(CATALOG_STAMP_KEY, onStamp);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener(CATALOG_STAMP_KEY, onStamp);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [refreshCatalogIfChanged]);
 
   useEffect(() => {
     const sorted = [...products].sort((a, b) => {
@@ -3178,7 +3428,32 @@ export function POSView({ visible = true }: { visible?: boolean }) {
 
     kdsWatchingRef.current = true;
     fetchKdsOrders();
-    void retryUnsyncedKdsSalesRef.current();
+    let cancelled = false;
+    let stopQueue: (() => void) | undefined;
+    let stopQueueNotice: (() => void) | undefined;
+    const refreshUncertainSales = () => {
+      void import('../lib/kdsQueue').then(async ({ listUncertainKdsSales }) => {
+        if (cancelled) return;
+        setKdsUncertainSales(await listUncertainKdsSales());
+      });
+    };
+    void import('../lib/kdsQueue').then(async ({ recoverKdsAttempts, listUncertainKdsSales, startKdsQueueConsumer }) => {
+      await recoverKdsAttempts();
+      if (cancelled) return;
+      setKdsUncertainSales(await listUncertainKdsSales());
+      if (cancelled) return;
+      stopQueue = startKdsQueueConsumer();
+    });
+    void import('../lib/kdsQueueNotice').then(({ subscribeKdsQueueChange }) => {
+      if (cancelled) return;
+      stopQueueNotice = subscribeKdsQueueChange(refreshUncertainSales);
+    });
+    const stopLocalNotice =
+      kdsMode === 'local'
+        ? subscribeLocalKdsChange(() => {
+            void fetchKdsOrders();
+          })
+        : undefined;
 
     if (kdsMode === 'server') {
       connectKdsWebSocket();
@@ -3210,17 +3485,25 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         clearTimeout(kdsWsReconnectRef.current);
         kdsWsReconnectRef.current = null;
       }
+      cancelled = true;
+      stopQueue?.();
+      stopQueueNotice?.();
+      stopLocalNotice?.();
     };
   }, [kdsMode, fetchKdsOrders, connectKdsWebSocket]);
 
   useEffect(() => {
-    setPosCartOpen(cart.length > 0);
-    setPosCheckoutBusy(processing);
-    return () => {
-      setPosCartOpen(false);
-      setPosCheckoutBusy(false);
-    };
+    setPosBusyState({
+      cartOpen: cart.length > 0,
+      checkoutBusy: processing,
+    });
   }, [cart.length, processing]);
+
+  useEffect(() => {
+    return () => {
+      setPosBusyState({ cartOpen: false, checkoutBusy: false });
+    };
+  }, []);
 
   // Focus address input when editing modal opens
   useEffect(() => {
@@ -3259,18 +3542,52 @@ export function POSView({ visible = true }: { visible?: boolean }) {
     </div>
   ) : null;
 
-  return (
-    <DndContext
-      sensors={sensors}
-      collisionDetection={closestCenter}
-      onDragStart={handleDragStart}
-      onDragEnd={handleDragEnd}
-    >
+  const posTree = (
+    <>
       <div
         className='flex flex-col h-screen'
         style={{ backgroundColor: 'var(--color-background)' }}
       >
         {kdsRetryBanner}
+        {kdsUncertainSales.length > 0 && (
+          <div
+            className='mx-4 mt-4 p-3 rounded-lg space-y-2'
+            style={{
+              backgroundColor: 'var(--color-background-accent)',
+              color: 'var(--color-text)',
+            }}
+          >
+            <p>Hay envíos a cocina inciertos. Conciliá cada venta antes de reenviar.</p>
+            {kdsUncertainSales.map((sale) => (
+              <div key={sale.id} className='flex items-center justify-between gap-2'>
+                <span>Venta #{sale.sale_number}</span>
+                <button
+                  className='px-3 py-1 rounded'
+                  style={{
+                    backgroundColor: 'var(--color-primary)',
+                    color: 'var(--color-on-primary)',
+                  }}
+                  onClick={() => {
+                    const orderId = window.prompt(
+                      'Si cocina ya tiene el pedido, ingresá el ID confirmado. Dejá vacío para marcar conciliado sin reenviar.'
+                    );
+                    void import('../lib/kdsQueue').then(async ({ reconcileKdsSale, listUncertainKdsSales }) => {
+                      if (orderId && orderId.trim()) {
+                        await reconcileKdsSale(sale.id, 'retry-put', orderId.trim());
+                        await sendToKDS(sale);
+                      } else if (orderId !== null) {
+                        await reconcileKdsSale(sale.id, 'mark-reconciled');
+                      }
+                      setKdsUncertainSales(await listUncertainKdsSales());
+                    });
+                  }}
+                >
+                  Conciliar
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         <div className='flex flex-1 min-h-0'>
         <div className='flex-1 overflow-auto scrollbar-hide relative'>
           {/* Sticky Filter Container */}
@@ -3436,119 +3753,31 @@ export function POSView({ visible = true }: { visible?: boolean }) {
             )}
           </div>
 
-          <div className='p-6 pt-0'>
-            <SortableContext
-              items={categories.map((cat) => `category-${cat}`)}
-              disabled={isLayoutLocked}
-            >
-              {categories
-                .filter(
-                  (cat) => selectedCategory === null || cat === selectedCategory
-                )
-                .map((category) => {
-                  // Handle combos category specially
-                  if (category === 'combos') {
-                    let filteredCombos = sortedCombos;
-                    if (selectedBurgerType !== null) {
-                      filteredCombos = sortedCombos.filter((combo) =>
-                        comboMatchesBurgerType(combo, selectedBurgerType)
-                      );
-                    }
-                    const comboIds = filteredCombos.map((c) => `combo-${c.id}`);
-                    return (
-                      <SortableCategory
-                        key='combos'
-                        category='combos'
-                        isLocked={isLayoutLocked}
-                      >
-                        <SortableContext
-                          items={comboIds}
-                          strategy={rectSortingStrategy}
-                          disabled={isLayoutLocked}
-                        >
-                          <div
-                            className={`grid gap-4 ${
-                              showPayment
-                                ? 'grid-cols-1 sm:grid-cols-2'
-                                : 'grid-cols-2 md:grid-cols-3 lg:grid-cols-3'
-                            }`}
-                          >
-                            {filteredCombos.map((combo) => (
-                              <SortableComboItem
-                                key={combo.id}
-                                combo={combo}
-                                isLocked={isLayoutLocked}
-                                onOpenComboModal={openComboModal}
-                                isOutOfStock={
-                                  comboStockStatus[combo.id] === false
-                                }
-                                stockCount={comboStockCounts[combo.id] || 0}
-                                displayPrice={
-                                  comboDisplayPrices[combo.id] ??
-                                  combo.fixed_price ??
-                                  0
-                                }
-                              />
-                            ))}
-                          </div>
-                        </SortableContext>
-                      </SortableCategory>
-                    );
-                  }
-
-                  const categoryProducts = activeProducts.filter((p) => {
-                    if (p.category !== category) return false;
-                    if (category === 'hamburguesas' && selectedBurgerType !== null) {
-                      if (getBurgerType(p.name) !== selectedBurgerType) return false;
-                    }
-                    return true;
-                  });
-                  const categoryProductIds = categoryProducts.map((p) => p.id);
-
-                  return (
-                    <SortableCategory
-                      key={category}
-                      category={category}
-                      isLocked={isLayoutLocked}
-                    >
-                      <SortableContext
-                        items={categoryProductIds}
-                        strategy={rectSortingStrategy}
-                        disabled={isLayoutLocked}
-                      >
-                        <div
-                          className={`grid gap-4 ${
-                            showPayment
-                              ? 'grid-cols-1 sm:grid-cols-2'
-                              : 'grid-cols-2 md:grid-cols-3 lg:grid-cols-3'
-                          }`}
-                        >
-                          {categoryProducts.map((product) => (
-                            <SortableProductItem
-                              key={product.id}
-                              product={product}
-                              isLocked={isLayoutLocked}
-                              onAddToCart={(p) => handleProductLongPress(p)}
-                              onLongPress={handleProductLongPress}
-                              getStock={getProductStock}
-                              displayPrice={getDisplayPrice(product)}
-                              hasRemovableIngredients={productsWithRemovableIngredients.has(
-                                product.id
-                              )}
-                              isOutOfStock={
-                                product.uses_materia_prima && !productStocksReady
-                                  ? false
-                                  : getProductStock(product) <= 0
-                              }
-                            />
-                          ))}
-                        </div>
-                      </SortableContext>
-                    </SortableCategory>
-                  );
-                })}
-            </SortableContext>
-          </div>
+          <PosCatalogDnd
+            sensors={sensors}
+            onDragStart={handleDragStart}
+            onDragEnd={handleDragEnd}
+            activeProduct={activeProduct ?? null}
+            activeCombo={activeCombo ?? null}
+            activeCategory={activeCategory}
+            categories={categories}
+            selectedCategory={selectedCategory}
+            selectedBurgerType={selectedBurgerType}
+            sortedCombos={sortedCombos}
+            productsById={productsById}
+            productsByCategory={productsByCategory}
+            isLayoutLocked={isLayoutLocked}
+            showPayment={showPayment}
+            onAddToCart={handleProductCardAction}
+            onOpenComboModal={openComboModal}
+            getProductStock={getProductStock}
+            getDisplayPrice={getDisplayPrice}
+            productsWithRemovableIngredients={productsWithRemovableIngredients}
+            productStocksReady={productStocksReady}
+            comboStockStatus={comboStockStatus}
+            comboStockCounts={comboStockCounts}
+            comboDisplayPrices={comboDisplayPrices}
+          />
         </div>
 
         <div
@@ -3601,11 +3830,10 @@ export function POSView({ visible = true }: { visible?: boolean }) {
                       setCart([]);
                       setShowPayment(false);
                       setCashReceived(0);
-                      setChangeBreakdown(null);
                       setBillHistory([]);
                       setPaymentMethod('cash');
                       setScheduledTime('');
-                      setCustomerName('');
+                      resetCustomerName();
                       setOrderType('pickup');
                       setDeliveryAddress('');
                     }
@@ -3851,7 +4079,6 @@ export function POSView({ visible = true }: { visible?: boolean }) {
                       onClick={() => {
                         setPaymentMethod('cash');
                         setCashReceived(0);
-                        setChangeBreakdown(null);
                         setBillHistory([]);
                       }}
                       className='py-2 px-3 rounded-lg font-semibold flex items-center justify-center gap-2 transition-all text-sm'
@@ -4167,30 +4394,10 @@ export function POSView({ visible = true }: { visible?: boolean }) {
                 </div>
               </div>
 
-              {/* Customer Name */}
-              <div className='mb-4'>
-                <label
-                  className='flex items-center gap-2 text-sm mb-2'
-                  style={{ color: 'var(--color-text)' }}
-                >
-                  <User size={16} />
-                  <span>Nombre del cliente (opcional)</span>
-                </label>
-                <input
-                  type='text'
-                  value={customerName}
-                  onChange={(e) =>
-                    setCustomerName(capitalizeCustomerName(e.target.value))
-                  }
-                  placeholder='Ej: Juan'
-                  className='w-full px-3 py-2 rounded-lg border focus:outline-none focus:ring-2'
-                  style={{
-                    backgroundColor: 'var(--color-background)',
-                    borderColor: 'var(--color-background-accent)',
-                    color: 'var(--color-text)',
-                  }}
-                />
-              </div>
+              <PosCustomerNameField
+                resetToken={customerNameReset}
+                onDraftChange={onCustomerNameDraft}
+              />
 
               {/* Order Type (Pickup / Delivery) */}
               <div className='mb-4'>
@@ -6478,59 +6685,12 @@ export function POSView({ visible = true }: { visible?: boolean }) {
         </div>
       )}
 
-      <DragOverlay>
-        {activeProduct ? (
-          <div className='opacity-80 rotate-3 scale-105 shadow-2xl'>
-            <button
-              className='w-full p-6 rounded-lg'
-              style={{
-                backgroundColor: 'var(--color-primary)',
-                color: 'var(--color-on-primary)',
-              }}
-            >
-              <div className='text-lg font-bold mb-2'>{activeProduct.name}</div>
-              <div className='text-2xl font-bold mb-1'>
-                {formatPrice(getDisplayPrice(activeProduct))}
-              </div>
-              <div className='text-sm opacity-90'>
-                Stock: {formatNumber(getProductStock(activeProduct))}
-              </div>
-            </button>
-          </div>
-        ) : activeCombo ? (
-          <div className='opacity-80 rotate-3 scale-105 shadow-2xl'>
-            <button
-              className='w-full p-6 rounded-lg'
-              style={{
-                backgroundColor: 'var(--color-accent)',
-                color: 'var(--color-on-accent)',
-              }}
-            >
-              <div className='text-lg font-bold mb-2'>{activeCombo.name}</div>
-              <div className='text-2xl font-bold mb-1'>
-                {formatPrice(
-                  comboDisplayPrices[activeCombo.id] ??
-                    activeCombo.fixed_price ??
-                    0
-                )}
-              </div>
-              <div className='text-sm opacity-90'>COMBO</div>
-            </button>
-          </div>
-        ) : activeCategory ? (
-          <div
-            className='opacity-80 scale-105 shadow-2xl backdrop-blur-sm rounded-lg px-4 py-2'
-            style={{ backgroundColor: 'var(--color-background-secondary)' }}
-          >
-            <h2
-              className='text-xl font-semibold capitalize'
-              style={{ color: 'var(--color-text)' }}
-            >
-              {activeCategory}
-            </h2>
-          </div>
-        ) : null}
-      </DragOverlay>
-    </DndContext>
+    </>
+  );
+  if (!SSB_MEASURE) return posTree;
+  return (
+    <Profiler id='pos' onRender={countPosCommit}>
+      {posTree}
+    </Profiler>
   );
 }

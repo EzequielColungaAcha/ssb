@@ -172,7 +172,33 @@ export function BusinessSwitcher({ collapsed }: { collapsed: boolean }) {
                       key={item.id}
                       type='button'
                       disabled={selected || saving}
-                      onClick={() => activateBusiness(item.id)}
+                      onClick={() => {
+                        void (async () => {
+                          try {
+                            const { isPosCheckoutBusy, isPosCartOpen } =
+                              await import('../lib/posBusy');
+                            if (isPosCheckoutBusy()) {
+                              window.alert('Hay un cobro en curso. Esperá a que termine.');
+                              return;
+                            }
+                            if (isPosCartOpen()) {
+                              const confirmed = window.confirm(
+                                'Hay un pedido abierto. Si cambiás de negocio se pierde. ¿Continuar?'
+                              );
+                              if (!confirmed) return;
+                              await activateBusiness(item.id, { confirmCart: true });
+                              return;
+                            }
+                            await activateBusiness(item.id);
+                          } catch (error) {
+                            window.alert(
+                              error instanceof Error
+                                ? error.message
+                                : 'No se pudo cambiar de negocio'
+                            );
+                          }
+                        })();
+                      }}
                       className='w-full flex items-center gap-2 px-2 py-2 rounded-lg text-left disabled:opacity-100'
                       style={{
                         backgroundColor: selected

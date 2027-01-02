@@ -16,11 +16,18 @@ function isoDate(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
+const shortDayFormatter = new Intl.DateTimeFormat('es-AR', {
+  month: 'short',
+  day: 'numeric',
+});
+
+const monthLabelFormatter = new Intl.DateTimeFormat('es-AR', {
+  year: 'numeric',
+  month: 'short',
+});
+
 function shortDayLabel(date: Date): string {
-  return date.toLocaleDateString('es-AR', {
-    month: 'short',
-    day: 'numeric',
-  });
+  return shortDayFormatter.format(date);
 }
 
 function weekStartOf(businessDate: Date): Date {
@@ -71,10 +78,7 @@ export function getTimeBucket(date: Date, timeFrame: TimeFrame): TimeBucket {
       );
       return {
         key: `${businessDate.getFullYear()}-${pad2(businessDate.getMonth() + 1)}`,
-        label: businessDate.toLocaleDateString('es-AR', {
-          year: 'numeric',
-          month: 'short',
-        }),
+        label: monthLabelFormatter.format(businessDate),
         sortDate,
       };
     }

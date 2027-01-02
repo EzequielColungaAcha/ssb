@@ -223,7 +223,7 @@ function AppContent() {
           </div>
         </div>
 
-        <div className='flex-1 p-3 space-y-2'>
+        <div className='flex-1 min-h-0 overflow-y-auto p-3 space-y-2'>
           {navigation.map((item) => {
             const Icon = item.icon;
             const isActive = currentView === item.id;

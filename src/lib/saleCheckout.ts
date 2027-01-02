@@ -12,6 +12,9 @@ import {
   type SaleItem,
   type SaleStockDeductions,
 } from './indexeddb';
+import { assertImportUnlocked } from './importLock';
+import { notifyLocalKdsChange } from './kdsLocalNotice';
+import { notifyKdsQueueChange } from './kdsQueueNotice';
 import {
   assertStockAvailable,
   buildStockDemand,
@@ -19,6 +22,17 @@ import {
   type StockLine,
   type StockSnapshot,
 } from './saleStock';
+import {
+  amountToMinor,
+  minorToPesosNumber,
+  sumHistoryMinors,
+} from './money';
+import { changeBreakdownTotalMinor } from './cashChange';
+import { bumpCatalogEpoch } from './catalogEpoch';
+import {
+  changeBreakdownRecord,
+  checkoutTotalPesos,
+} from './cartTotal';
 
 export const CASH_DENOMINATIONS = [
   10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000,
@@ -74,31 +88,56 @@ const CHECKOUT_STORES = [
 ];
 
 function saleTotal(items: CheckoutItemInput[], deliveryCharge?: number): number {
-  const comboPrices = new Map<string, number>();
-  let standalone = 0;
-  for (const item of items) {
-    if (item.combo_instance_id && item.combo_unit_price !== undefined) {
-      if (!comboPrices.has(item.combo_instance_id)) {
-        comboPrices.set(item.combo_instance_id, item.combo_unit_price);
-      }
-    } else {
-      standalone += item.product_price * item.quantity;
-    }
-  }
-  const combos = [...comboPrices.values()].reduce((sum, price) => sum + price, 0);
-  return standalone + combos + (deliveryCharge || 0);
+  return checkoutTotalPesos(items, deliveryCharge);
 }
 
-async function loadSnapshot(tx: IDBTransaction): Promise<StockSnapshot> {
-  const products = (await idbRequest(
-    tx.objectStore('products').getAll()
-  )) as Product[];
-  const materiaPrima = (await idbRequest(
-    tx.objectStore('materia_prima').getAll()
-  )) as MateriaPrima[];
-  const links = (await idbRequest(
-    tx.objectStore('product_materia_prima').getAll()
-  )) as ProductMateriaPrima[];
+async function loadSnapshot(
+  tx: IDBTransaction,
+  productIds?: string[]
+): Promise<StockSnapshot> {
+  const uniqueIds = productIds ? [...new Set(productIds)] : null;
+  const products: Product[] = [];
+  const links: ProductMateriaPrima[] = [];
+
+  if (uniqueIds) {
+    for (const productId of uniqueIds) {
+      const product = (await idbRequest(
+        tx.objectStore('products').get(productId)
+      )) as Product | undefined;
+      if (product) products.push(product);
+      const productLinks = (await idbRequest(
+        tx.objectStore('product_materia_prima').index('product_id').getAll(productId)
+      )) as ProductMateriaPrima[];
+      links.push(...productLinks);
+    }
+  } else {
+    products.push(
+      ...((await idbRequest(tx.objectStore('products').getAll())) as Product[])
+    );
+    links.push(
+      ...((await idbRequest(
+        tx.objectStore('product_materia_prima').getAll()
+      )) as ProductMateriaPrima[])
+    );
+  }
+
+  const materiaIds = [...new Set(links.map((link) => link.materia_prima_id))];
+  const materiaPrima: MateriaPrima[] = [];
+  if (uniqueIds) {
+    for (const materiaId of materiaIds) {
+      const row = (await idbRequest(
+        tx.objectStore('materia_prima').get(materiaId)
+      )) as MateriaPrima | undefined;
+      if (row) materiaPrima.push(row);
+    }
+  } else {
+    materiaPrima.push(
+      ...((await idbRequest(
+        tx.objectStore('materia_prima').getAll()
+      )) as MateriaPrima[])
+    );
+  }
+
   const linksByProduct = new Map<string, ProductMateriaPrima[]>();
   for (const link of links) {
     const list = linksByProduct.get(link.product_id) || [];
@@ -199,21 +238,71 @@ async function ensureDrawerRows(tx: IDBTransaction): Promise<CashDrawer[]> {
   return [...byDenomination.values()];
 }
 
+export function assertCashReconciles(input: {
+  totalAmount: number;
+  cashReceived?: number;
+  billHistory?: number[];
+  changeBreakdown?: Array<{ bill_value: number; quantity: number }>;
+}): { receivedMinor: number; givenMinor: number; changeGiven: number } {
+  const totalMinor = amountToMinor(input.totalAmount);
+  const history = input.billHistory || [];
+  if (history.length === 0) {
+    throw new Error('Faltan los billetes del efectivo recibido');
+  }
+  const receivedMinor = sumHistoryMinors(history);
+  if (receivedMinor <= 0 && totalMinor > 0) {
+    throw new Error('Faltan los billetes del efectivo recibido');
+  }
+  if (input.cashReceived !== undefined) {
+    if (amountToMinor(input.cashReceived) !== receivedMinor) {
+      throw new Error('El efectivo recibido no coincide con los billetes');
+    }
+  }
+  if (receivedMinor < totalMinor) {
+    throw new Error('El efectivo recibido es menor que el total');
+  }
+  const givenMinor = changeBreakdownTotalMinor(input.changeBreakdown);
+  if (receivedMinor - givenMinor !== totalMinor) {
+    throw new Error('El vuelto no coincide con el total');
+  }
+  for (const change of input.changeBreakdown || []) {
+    if (!Number.isInteger(change.quantity) || change.quantity < 0) {
+      throw new Error('Cantidad de billetes inválida');
+    }
+  }
+  return {
+    receivedMinor,
+    givenMinor,
+    changeGiven: minorToPesosNumber(receivedMinor - totalMinor),
+  };
+}
+
+let drawerWriteFault: (() => void) | null = null;
+
+export function setDrawerWriteFaultForTests(fault: (() => void) | null): void {
+  drawerWriteFault = fault;
+}
+
 async function applyCashSale(
   tx: IDBTransaction,
   saleId: string,
   billHistory: number[],
   changeBreakdown: Array<{ bill_value: number; quantity: number }> | undefined
 ): Promise<Record<string, number>> {
+  if (billHistory.length === 0) {
+    throw new Error('Faltan los billetes del efectivo recibido');
+  }
   const rows = await ensureDrawerRows(tx);
   const byDenomination = new Map(rows.map((row) => [row.denomination, { ...row }]));
   const billsReceived: Record<string, number> = {};
+  const touched = new Set<number>();
   const now = new Date().toISOString();
 
   for (const denomination of billHistory) {
     const row = byDenomination.get(denomination);
     if (!row) throw new Error('Ese billete no está en la caja');
     row.quantity += 1;
+    touched.add(denomination);
     billsReceived[String(denomination)] =
       (billsReceived[String(denomination)] || 0) + 1;
   }
@@ -225,25 +314,26 @@ async function applyCashSale(
       throw new Error('No hay billetes suficientes para el vuelto');
     }
     row.quantity -= change.quantity;
+    touched.add(change.bill_value);
     billsOut[String(change.bill_value)] = change.quantity;
   }
 
-  for (const row of byDenomination.values()) {
+  for (const denomination of touched) {
+    const row = byDenomination.get(denomination);
+    if (!row) continue;
     await idbRequest(
       tx.objectStore('cash_drawer').put({ ...row, updated_at: now })
     );
   }
 
-  if (billHistory.length > 0) {
-    const movement: CashMovement = {
-      id: crypto.randomUUID(),
-      movement_type: 'sale',
-      bills_in: billsReceived,
-      sale_id: saleId,
-      created_at: now,
-    };
-    await idbRequest(tx.objectStore('cash_movements').add(movement));
-  }
+  const movement: CashMovement = {
+    id: crypto.randomUUID(),
+    movement_type: 'sale',
+    bills_in: billsReceived,
+    sale_id: saleId,
+    created_at: now,
+  };
+  await idbRequest(tx.objectStore('cash_movements').add(movement));
   if (Object.keys(billsOut).length > 0) {
     const movement: CashMovement = {
       id: crypto.randomUUID(),
@@ -301,6 +391,9 @@ export async function checkoutSale(input: CheckoutInput): Promise<Sale> {
     throw new Error('La dirección de entrega es obligatoria');
   }
 
+  await db.init();
+  assertImportUnlocked(db.databaseName);
+
   return db.runReadWrite(CHECKOUT_STORES, async (tx) => {
     const existing = (await idbRequest(
       tx.objectStore('sales').index('checkout_id').get(input.checkoutId)
@@ -309,7 +402,10 @@ export async function checkoutSale(input: CheckoutInput): Promise<Sale> {
       throw new Error('Esta venta ya fue registrada');
     }
 
-    const snapshot = await loadSnapshot(tx);
+    const snapshot = await loadSnapshot(
+      tx,
+      input.items.map((item) => item.product_id)
+    );
     const demand = buildStockDemand(
       linesFromItems(input.items),
       snapshot,
@@ -320,24 +416,23 @@ export async function checkoutSale(input: CheckoutInput): Promise<Sale> {
     const now = new Date().toISOString();
     const saleNumber = await nextSaleNumber(tx);
     const totalAmount = saleTotal(input.items, input.deliveryCharge);
+    const cashSettlement =
+      input.paymentMethod === 'cash'
+        ? assertCashReconciles({
+            totalAmount,
+            cashReceived: input.cashReceived,
+            billHistory: input.billHistory,
+            changeBreakdown: input.changeBreakdown,
+          })
+        : null;
     const sale: Sale = {
       id: crypto.randomUUID(),
       sale_number: saleNumber,
       total_amount: totalAmount,
       payment_method: input.paymentMethod,
       cash_received: input.cashReceived,
-      change_given:
-        input.cashReceived !== undefined
-          ? input.cashReceived - totalAmount
-          : undefined,
-      bills_change: input.billsChange
-        ? Object.fromEntries(
-            Object.entries(input.billsChange).map(([key, value]) => [
-              String(key),
-              value,
-            ])
-          )
-        : undefined,
+      change_given: cashSettlement ? cashSettlement.changeGiven : undefined,
+      bills_change: changeBreakdownRecord(input.changeBreakdown),
       scheduled_time: input.scheduledTime,
       customer_name: input.customerName,
       order_type: input.orderType,
@@ -350,6 +445,17 @@ export async function checkoutSale(input: CheckoutInput): Promise<Sale> {
     };
 
     await applyDemand(tx, snapshot, demand.products, demand.materiaPrima, -1);
+
+    const settings = (await idbRequest(
+      tx.objectStore('app_settings').get('default')
+    )) as AppSettings | undefined;
+    if (settings?.import_lock_owner && (settings.import_lock_expires_at || 0) > Date.now()) {
+      throw new Error('Hay una importación en curso');
+    }
+    const kdsMode = settings?.kds_mode || (settings?.kds_enabled ? 'server' : 'off');
+    if (kdsMode !== 'off') {
+      sale.kds_sync = 'pending';
+    }
 
     if (input.paymentMethod === 'cash') {
       sale.bills_received = await applyCashSale(
@@ -364,6 +470,7 @@ export async function checkoutSale(input: CheckoutInput): Promise<Sale> {
     }
 
     await idbRequest(tx.objectStore('sales').add(sale));
+    bumpCatalogEpoch();
 
     const chargedCombos = new Set<string>();
     for (const item of input.items) {
@@ -398,6 +505,9 @@ export async function checkoutSale(input: CheckoutInput): Promise<Sale> {
     }
 
     return sale;
+  }).then((sale) => {
+    if (sale.kds_sync === 'pending') notifyKdsQueueChange();
+    return sale;
   });
 }
 
@@ -421,22 +531,21 @@ export async function settleUnpaidSale(input: {
       }
 
       const now = new Date().toISOString();
+      const cashSettlement =
+        input.paymentMethod === 'cash'
+          ? assertCashReconciles({
+              totalAmount: sale.total_amount,
+              cashReceived: input.cashReceived,
+              billHistory: input.billHistory,
+              changeBreakdown: input.changeBreakdown,
+            })
+          : null;
       const updated: Sale = {
         ...sale,
         payment_method: input.paymentMethod,
         cash_received: input.cashReceived,
-        change_given:
-          input.cashReceived !== undefined
-            ? input.cashReceived - sale.total_amount
-            : undefined,
-        bills_change: input.billsChange
-          ? Object.fromEntries(
-              Object.entries(input.billsChange).map(([key, value]) => [
-                String(key),
-                value,
-              ])
-            )
-          : undefined,
+        change_given: cashSettlement ? cashSettlement.changeGiven : undefined,
+        bills_change: changeBreakdownRecord(input.changeBreakdown),
         settled_at: now,
       };
 
@@ -450,14 +559,25 @@ export async function settleUnpaidSale(input: {
       }
 
       await idbRequest(tx.objectStore('sales').put(updated));
+      bumpCatalogEpoch();
       return updated;
     }
   );
 }
 
+async function writeDrawerMovement(
+  tx: IDBTransaction,
+  movement: CashMovement
+): Promise<void> {
+  if (drawerWriteFault) drawerWriteFault();
+  await idbRequest(tx.objectStore('cash_movements').add(movement));
+}
+
 export async function adjustBillQuantity(
   denomination: number,
-  delta: number
+  delta: number,
+  logType?: CashMovement['movement_type'],
+  description?: string
 ): Promise<void> {
   await db.runReadWrite(['cash_drawer', 'cash_movements'], async (tx) => {
     const rows = await ensureDrawerRows(tx);
@@ -465,32 +585,91 @@ export async function adjustBillQuantity(
     if (!row) throw new Error('Billete no encontrado');
     const quantity = row.quantity + delta;
     if (quantity < 0) throw new Error('No hay suficientes billetes');
+    const now = new Date().toISOString();
     await idbRequest(
       tx.objectStore('cash_drawer').put({
         ...row,
         quantity,
-        updated_at: new Date().toISOString(),
+        updated_at: now,
       })
     );
+    if (delta !== 0) {
+      const billChange = { [String(denomination)]: Math.abs(delta) };
+      await writeDrawerMovement(tx, {
+        id: crypto.randomUUID(),
+        movement_type: logType || (delta > 0 ? 'manual_add' : 'manual_remove'),
+        bills_in: delta > 0 ? billChange : undefined,
+        bills_out: delta < 0 ? billChange : undefined,
+        notes: description,
+        created_at: now,
+      });
+    }
   });
 }
 
 export async function setBillQuantity(
   denomination: number,
-  quantity: number
+  quantity: number,
+  logType?: CashMovement['movement_type'],
+  description?: string
 ): Promise<void> {
   if (quantity < 0) throw new Error('La cantidad no puede ser negativa');
-  await db.runReadWrite(['cash_drawer'], async (tx) => {
+  await db.runReadWrite(['cash_drawer', 'cash_movements'], async (tx) => {
     const rows = await ensureDrawerRows(tx);
     const row = rows.find((item) => item.denomination === denomination);
     if (!row) throw new Error('Billete no encontrado');
+    const delta = quantity - row.quantity;
+    const now = new Date().toISOString();
     await idbRequest(
       tx.objectStore('cash_drawer').put({
         ...row,
         quantity,
-        updated_at: new Date().toISOString(),
+        updated_at: now,
       })
     );
+    if (delta !== 0) {
+      const billChange = { [String(denomination)]: Math.abs(delta) };
+      await writeDrawerMovement(tx, {
+        id: crypto.randomUUID(),
+        movement_type: logType || (delta > 0 ? 'manual_add' : 'manual_remove'),
+        bills_in: delta > 0 ? billChange : undefined,
+        bills_out: delta < 0 ? billChange : undefined,
+        notes: description,
+        created_at: now,
+      });
+    }
+  });
+}
+
+export async function closeCashDrawer(): Promise<number> {
+  return db.runReadWrite(['cash_drawer', 'cash_movements'], async (tx) => {
+    const rows = await ensureDrawerRows(tx);
+    const now = new Date().toISOString();
+    const billsOut: Record<string, number> = {};
+    let totalMinor = 0;
+    for (const row of rows) {
+      if (row.quantity < 0) throw new Error('Cantidad de billetes inválida');
+      if (row.quantity > 0) {
+        billsOut[String(row.denomination)] = row.quantity;
+        totalMinor += amountToMinor(row.denomination) * row.quantity;
+      }
+      await idbRequest(
+        tx.objectStore('cash_drawer').put({
+          ...row,
+          quantity: 0,
+          updated_at: now,
+        })
+      );
+    }
+    const totalPesos = minorToPesosNumber(totalMinor);
+    await writeDrawerMovement(tx, {
+      id: crypto.randomUUID(),
+      movement_type: 'cash_closing',
+      bills_out: billsOut,
+      notes: `Cierre de caja - Total: $${totalPesos.toFixed(2)}`,
+      created_at: now,
+    });
+    return totalPesos;
   });
 }
 
@@ -575,6 +754,10 @@ export async function updateSaleMeta(input: {
       await idbRequest(tx.objectStore('kds_orders').put(input.kdsOrder));
     }
     return updated;
+  }).then((updated) => {
+    if (input.writeLocalKds && input.kdsOrder) notifyLocalKdsChange();
+    if (updated.kds_sync === 'pending') notifyKdsQueueChange();
+    return updated;
   });
 }
 
@@ -600,6 +783,7 @@ export async function markSaleKdsSync(
       })
     );
   });
+  notifyKdsQueueChange();
 }
 
 export function usableKdsOrderId(value: unknown): string | undefined {
@@ -639,6 +823,7 @@ export async function markSaleKdsPostWithoutId(saleId: string): Promise<void> {
       })
     );
   });
+  notifyKdsQueueChange();
 }
 
 export async function readPersistedSaleForKds(saleId: string): Promise<{
@@ -654,10 +839,11 @@ export async function readPersistedSaleForKds(saleId: string): Promise<{
 
 export async function listPendingKdsSales(): Promise<Sale[]> {
   await db.init();
-  const sales = await db.getAll<Sale>('sales');
-  return sales.filter(
-    (sale) => sale.kds_sync === 'pending' || sale.kds_sync === 'failed'
-  );
+  const [pending, failed] = await Promise.all([
+    db.getAllByIndex<Sale>('sales', 'kds_sync', 'pending'),
+    db.getAllByIndex<Sale>('sales', 'kds_sync', 'failed'),
+  ]);
+  return [...pending, ...failed];
 }
 
 export async function applySaleEdit(input: {
@@ -704,7 +890,10 @@ export async function applySaleEdit(input: {
         );
       }
 
-      const snapshot = await loadSnapshot(tx);
+      const snapshot = await loadSnapshot(tx, [
+        ...previousItems.map((item) => item.product_id),
+        ...input.items.map((item) => item.product_id),
+      ]);
       const previousDemand = {
         products: new Map(
           sale.stock_deductions.products.map((row) => [
@@ -815,5 +1004,9 @@ export async function applySaleEdit(input: {
 
       return updated;
     }
-  );
+  ).then((updated) => {
+    if (input.writeLocalKds && input.kdsOrder) notifyLocalKdsChange();
+    if (updated.kds_sync === 'pending') notifyKdsQueueChange();
+    return updated;
+  });
 }

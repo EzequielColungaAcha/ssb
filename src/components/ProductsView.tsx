@@ -17,7 +17,8 @@ import {
 import { toast } from 'sonner';
 import { useProducts } from '../hooks/useProducts';
 import { useMateriaPrima } from '../hooks/useMateriaPrima';
-import { Product, AppSettings, db } from '../lib/indexeddb';
+import { Product, AppSettings, db, patchAppSettings } from '../lib/indexeddb';
+import { saveProductWithRecipe } from '../lib/productSave';
 import { availableRecipeStock, snapshotFromCatalog } from '../lib/saleStock';
 import { formatPrice, formatNumber } from '../lib/utils';
 import {
@@ -44,14 +45,17 @@ const emptyProductForm = {
 
 export function ProductsView() {
   const [activeTab, setActiveTab] = useState<'products' | 'combos'>('products');
-  const { products, addProduct, updateProduct, deleteProduct, loading } =
-    useProducts();
+  const {
+    products,
+    deleteProduct,
+    toggleProductActive,
+    loading,
+    refresh: refreshProducts,
+  } = useProducts();
   const {
     materiaPrima,
     getProductMateriaPrima,
     getProductMateriaPrimaCached,
-    setProductMateriaPrima,
-    calculateProductCost,
     productMPCache,
   } = useMateriaPrima();
   const [productStocks, setProductStocks] = useState<Record<string, number>>(
@@ -136,12 +140,7 @@ export function ProductsView() {
         ? current.filter((c) => c !== categoryValue)
         : [...current, categoryValue];
 
-      const updatedSettings: AppSettings = {
-        ...(settings || { id: 'default', pos_layout_locked: false, updated_at: new Date().toISOString() }),
-        hidden_categories: updated,
-        updated_at: new Date().toISOString(),
-      };
-      await db.put('app_settings', updatedSettings);
+      await patchAppSettings({ hidden_categories: updated });
       setHiddenCategories(updated);
       toast.success(
         updated.includes(categoryValue)
@@ -236,68 +235,50 @@ export function ProductsView() {
           ? priceFromMarkup(liveCost, parsedMarkup)
           : parseFloat(formData.price);
 
-      let productId = editingId;
-
-      if (editingId) {
-        await updateProduct(editingId, {
+      const now = new Date().toISOString();
+      const existing = editingId
+        ? products.find((product) => product.id === editingId)
+        : undefined;
+      const productId = editingId || crypto.randomUUID();
+      const recipe = usesMateriaPrima
+        ? materiaPrimaItems.map((item) => ({
+            materia_prima_id: item.materia_prima_id,
+            quantity: parseFloat(item.quantity || '0'),
+            removable: item.removable,
+            is_variable: item.is_variable,
+            min_quantity: item.is_variable ? parseFloat(item.min_quantity) : undefined,
+            max_quantity: item.is_variable ? parseFloat(item.max_quantity) : undefined,
+            default_quantity: item.is_variable ? parseFloat(item.default_quantity) : undefined,
+            price_per_unit: item.is_variable ? parseFloat(item.price_per_unit) : undefined,
+            linked_to: item.linked_to || undefined,
+            linked_multiplier: item.linked_to ? parseFloat(item.linked_multiplier) : undefined,
+          }))
+        : null;
+      await saveProductWithRecipe({
+        product: {
+          id: productId,
           name: formData.name,
           description: formData.description,
           price: salePrice,
           price_type: priceType,
           markup_percent: priceType === 'markup' ? parsedMarkup : undefined,
-          ...(usesMateriaPrima
-            ? { stock: 0 }
-            : {
-                production_cost: productionCost,
-                stock: parseInt(formData.stock),
-              }),
-          category: formData.category,
-          active: formData.active,
-          uses_materia_prima: usesMateriaPrima,
-        } as Partial<Product>);
-      } else {
-        const newProduct = await addProduct({
-          name: formData.name,
-          description: formData.description,
-          price: salePrice,
-          price_type: priceType,
-          markup_percent: priceType === 'markup' ? parsedMarkup : undefined,
-          production_cost: usesMateriaPrima ? 0 : productionCost,
+          production_cost: usesMateriaPrima ? liveCost : productionCost,
           stock: usesMateriaPrima ? 0 : parseInt(formData.stock || '0'),
           category: formData.category,
           active: formData.active,
           uses_materia_prima: usesMateriaPrima,
-        });
-        productId = newProduct;
-      }
-
-      if (usesMateriaPrima && productId) {
-        const items = materiaPrimaItems.map((item) => ({
-          materia_prima_id: item.materia_prima_id,
-          quantity: parseFloat(item.quantity || '0'),
-          removable: item.removable,
-          is_variable: item.is_variable,
-          min_quantity: item.is_variable ? parseFloat(item.min_quantity) : undefined,
-          max_quantity: item.is_variable ? parseFloat(item.max_quantity) : undefined,
-          default_quantity: item.is_variable ? parseFloat(item.default_quantity) : undefined,
-          price_per_unit: item.is_variable ? parseFloat(item.price_per_unit) : undefined,
-          linked_to: item.linked_to || undefined,
-          linked_multiplier: item.linked_to ? parseFloat(item.linked_multiplier) : undefined,
-        }));
-        await setProductMateriaPrima(productId, items);
-
-        const cost = await calculateProductCost(productId);
-        await updateProduct(
-          productId,
-          {
-            production_cost: cost,
-            ...(priceType === 'markup'
-              ? { price: priceFromMarkup(cost, parsedMarkup) }
-              : {}),
-          },
-          { recordHistory: Boolean(editingId) }
-        );
-      }
+          display_order: existing?.display_order,
+          created_at: existing?.created_at || now,
+          updated_at: now,
+        },
+        recipe,
+        productionCost: usesMateriaPrima ? liveCost : productionCost,
+        price:
+          usesMateriaPrima && priceType === 'markup'
+            ? priceFromMarkup(liveCost, parsedMarkup)
+            : salePrice,
+      });
+      await refreshProducts();
 
       setFormData(emptyProductForm);
       setMateriaPrimaItems([]);
@@ -354,51 +335,56 @@ export function ProductsView() {
 
   const handleToggleActive = async (product: Product) => {
     try {
-      await updateProduct(product.id, { active: !product.active });
+      await toggleProductActive(product.id, !product.active);
       toast.success(product.active ? 'Producto desactivado' : 'Producto activado');
-    } catch {
-      toast.error('Error al cambiar estado');
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : 'Error al cambiar estado'
+      );
     }
   };
 
   const handleDuplicate = async (product: Product) => {
     try {
-      const newId = await addProduct({
-        name: product.name + ' (Copia)',
-        description: product.description,
-        price: product.price,
-        price_type: product.price_type,
-        markup_percent: product.markup_percent,
-        production_cost: product.uses_materia_prima ? 0 : product.production_cost,
-        stock: product.uses_materia_prima ? 0 : product.stock,
-        category: product.category,
-        active: product.active,
-        uses_materia_prima: product.uses_materia_prima || false,
+      const now = new Date().toISOString();
+      const newId = crypto.randomUUID();
+      const items = product.uses_materia_prima
+        ? await getProductMateriaPrima(product.id)
+        : [];
+      const recipe = product.uses_materia_prima
+        ? items.map((item) => ({
+            materia_prima_id: item.materia_prima_id,
+            quantity: item.quantity ?? 0,
+            removable: item.removable ?? true,
+            is_variable: item.is_variable,
+            min_quantity: item.min_quantity,
+            max_quantity: item.max_quantity,
+            default_quantity: item.default_quantity,
+            price_per_unit: item.price_per_unit,
+            linked_to: item.linked_to,
+            linked_multiplier: item.linked_multiplier,
+          }))
+        : null;
+      await saveProductWithRecipe({
+        product: {
+          id: newId,
+          name: product.name + ' (Copia)',
+          description: product.description,
+          price: product.price,
+          price_type: product.price_type,
+          markup_percent: product.markup_percent,
+          production_cost: product.production_cost,
+          stock: product.uses_materia_prima ? 0 : product.stock,
+          category: product.category,
+          active: product.active,
+          uses_materia_prima: product.uses_materia_prima || false,
+          display_order: product.display_order,
+          created_at: now,
+          updated_at: now,
+        },
+        recipe,
       });
-
-      if (product.uses_materia_prima && newId) {
-        const items = await getProductMateriaPrima(product.id);
-        const mappedItems = items.map((item) => ({
-          materia_prima_id: item.materia_prima_id,
-          quantity: item.quantity ?? 0,
-          removable: item.removable ?? true,
-          is_variable: item.is_variable,
-          min_quantity: item.min_quantity,
-          max_quantity: item.max_quantity,
-          default_quantity: item.default_quantity,
-          price_per_unit: item.price_per_unit,
-          linked_to: item.linked_to,
-          linked_multiplier: item.linked_multiplier,
-        }));
-        await setProductMateriaPrima(newId, mappedItems);
-        const cost = await calculateProductCost(newId);
-        await updateProduct(newId, {
-          production_cost: cost,
-          ...(product.price_type === 'markup'
-            ? { price: priceFromMarkup(cost, product.markup_percent ?? 0) }
-            : {}),
-        });
-      }
+      await refreshProducts();
 
       toast.success('Producto duplicado exitosamente');
     } catch (error) {
@@ -417,7 +403,9 @@ export function ProductsView() {
             await deleteProduct(id);
             toast.success('Producto eliminado exitosamente');
           } catch (error) {
-            toast.error('Error al eliminar el producto');
+            toast.error(
+              error instanceof Error ? error.message : 'Error al eliminar el producto'
+            );
             console.error(error);
           }
         },
@@ -438,10 +426,9 @@ export function ProductsView() {
 
   const exportProductsForWeb = async () => {
     try {
-      const exportData = await Promise.all(
-        products
+      const exportData = products
           .filter((p) => p.active)
-          .map(async (p) => {
+          .map((p) => {
             let ingredients: Array<{
               id: string;
               name: string;
@@ -453,7 +440,7 @@ export function ProductsView() {
             }> = [];
 
             if (p.uses_materia_prima) {
-              const productIngredients = await getProductMateriaPrima(p.id);
+              const productIngredients = getProductMateriaPrimaCached(p.id);
               ingredients = productIngredients
                 .filter((i) => i.removable || i.is_variable)
                 .map((i) => {
@@ -489,8 +476,7 @@ export function ProductsView() {
               category: p.category,
               ingredients,
             };
-          })
-      );
+          });
 
       const jsonString = JSON.stringify(exportData, null, 2);
       const blob = new Blob([jsonString], { type: 'application/json' });

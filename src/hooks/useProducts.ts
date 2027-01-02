@@ -1,20 +1,29 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   db,
   priceValuesDiffer,
   Product,
   recordPriceChange,
+  type SaleStockDeductions,
 } from '../lib/indexeddb';
+import {
+  deleteProductFromCatalog,
+  setProductActive,
+} from '../lib/productCatalog';
+import { applyProductDeductions } from '../lib/localStock';
 
 export function useProducts() {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    loadProducts();
-  }, []);
+  const applyLocalDeductions = useCallback(
+    (deductions?: SaleStockDeductions | null) => {
+      setProducts((current) => applyProductDeductions(current, deductions));
+    },
+    []
+  );
 
-  const loadProducts = async () => {
+  const loadProducts = useCallback(async () => {
     try {
       await db.init();
       const data = await db.getAll<Product>('products');
@@ -28,7 +37,11 @@ export function useProducts() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    loadProducts();
+  }, [loadProducts]);
 
   const addProduct = async (product: Omit<Product, 'id' | 'created_at' | 'updated_at'>) => {
     try {
@@ -102,35 +115,20 @@ export function useProducts() {
 
   const deleteProduct = async (id: string) => {
     try {
-      await db.init();
-      await db.runReadWrite(['products', 'product_materia_prima'], async (tx) => {
-        const links = await new Promise<Array<{ id: string }>>(
-          (resolve, reject) => {
-            const request = tx
-              .objectStore('product_materia_prima')
-              .index('product_id')
-              .getAll(id);
-            request.onsuccess = () =>
-              resolve(request.result as Array<{ id: string }>);
-            request.onerror = () => reject(request.error);
-          }
-        );
-        for (const link of links) {
-          await new Promise<void>((resolve, reject) => {
-            const request = tx.objectStore('product_materia_prima').delete(link.id);
-            request.onsuccess = () => resolve();
-            request.onerror = () => reject(request.error);
-          });
-        }
-        await new Promise<void>((resolve, reject) => {
-          const request = tx.objectStore('products').delete(id);
-          request.onsuccess = () => resolve();
-          request.onerror = () => reject(request.error);
-        });
-      });
+      await deleteProductFromCatalog(id);
       await loadProducts();
     } catch (error) {
       console.error('Error deleting product:', error);
+      throw error;
+    }
+  };
+
+  const toggleProductActive = async (id: string, active: boolean) => {
+    try {
+      await setProductActive(id, active);
+      await loadProducts();
+    } catch (error) {
+      console.error('Error changing product state:', error);
       throw error;
     }
   };
@@ -161,7 +159,9 @@ export function useProducts() {
     addProduct,
     updateProduct,
     deleteProduct,
+    toggleProductActive,
     updateStock,
     refresh: loadProducts,
+    applyLocalDeductions,
   };
 }
