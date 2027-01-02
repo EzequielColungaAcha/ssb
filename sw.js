@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ssb-pos-app-v1.3.9';
+const CACHE_NAME = 'ssb-pos-app-v1.3.10';
 const CACHE_PREFIX = 'ssb-pos-app-';
 const SHELL_URLS = [
   './',
@@ -7,7 +7,7 @@ const SHELL_URLS = [
   './icon-192.png',
   './icon-512.png',
 ];
-const PRECACHE_URLS = ["./","./index.html","./manifest.json","./icon-192.png","./icon-512.png","./assets/CashDrawerView-myGr1yJl.js","./assets/MateriaPrimaView-BgWu8ZwO.js","./assets/MetricsView-S3fRYReD.js","./assets/PriceHistoryAccordion-BIil5Npq.js","./assets/ProductsView-CGu1fTFb.js","./assets/SalesView-D3k02pn3.js","./assets/SettingsView-DieZYYbs.js","./assets/button-BXEJz2Ab.js","./assets/chart-DTjmrt7Q.js","./assets/dataBackup-BoyyPNnw.js","./assets/download-BWR2Z24D.js","./assets/filter-CIM6F_Ie.js","./assets/index-CkrHs7d0.js","./assets/index-DPxpkotO.css","./assets/kdsQueue-CLvOu88U.js","./assets/kdsResend-D-BfZw_e.js","./assets/monitor-CsIVOkSU.js","./assets/plus-CfPuuHIH.js"];
+const PRECACHE_URLS = ["./","./index.html","./manifest.json","./icon-192.png","./icon-512.png","./assets/CashDrawerView-Db5w7FYJ.js","./assets/MateriaPrimaView-Dl__Wdha.js","./assets/MetricsView-BQl81pci.js","./assets/PriceHistoryAccordion-BEcJWpsV.js","./assets/ProductsView-ZSYbUQ-W.js","./assets/SalesView-BWyuxgto.js","./assets/SettingsView-C9G_ulrf.js","./assets/button-BNDjKxr6.js","./assets/dataBackup-CvQgMTOn.js","./assets/download-BCl6yEXQ.js","./assets/filter-G-NVeSGl.js","./assets/index-4SUfVrB8.css","./assets/index-raZQ0JRO.js","./assets/kdsQueue-BH2Tvear.js","./assets/kdsResend-xGMkfPwd.js","./assets/monitor-B66ulgJj.js","./assets/plus-B6z4CQgA.js"];
 const acceptedClients = new Set();
 
 function injectedPrecacheUrls() {
@@ -179,6 +179,11 @@ self.addEventListener('fetch', (event) => {
           return response;
         });
         try {
+          if (self.navigator.onLine) {
+            const response = await network;
+            if (response && response.ok) return response;
+            return cached || response;
+          }
           const response = await Promise.race([
             network,
             new Promise((_, reject) =>
